@@ -4,8 +4,12 @@
 
 Luma is a native Rust/SDL2/OpenGL ES 2 launcher for rooted LG webOS TVs. Rust source is in
 `src/`, original assets/translations in `assets/`, shared vector geometry in `vector-geometry/`,
-the host SVG compiler in `tools/vector-assets/`, packaging/tooling in `tools/`, and desktop smoke
+the font format in `glyph-pack/`, the host SVG compiler in `tools/vector-assets/`, packaging/tooling in `tools/`, and desktop smoke
 scripts in `tests/`. There is no React/JSX/browser application. Read `development.md` for details.
+
+This is the `paxthemax/lg-luma` fork: a rewrite of `ecklf/lg-luma` for memory use and speed. Keep
+layout and pixels equal to upstream unless a change is meant to be visible, avoid allocations in
+code that runs every frame, and keep the in-app updater on this repository.
 
 Use pnpm, Oxlint and Oxfmt for build tools; Cargo/rustfmt/Clippy for Rust. `nix develop` supplies
 pinned Rust 1.93, ARMv7 std, Node 24, pnpm 10.34.5, SDL2, woff2 and Python/fontTools. The webOS

@@ -2,6 +2,12 @@
 
 A native launcher for rooted LG webOS TVs, inspired by Apple TV.
 
+> [!NOTE]
+> **This is a rewrite of [ecklf/lg-luma](https://github.com/ecklf/lg-luma)** aimed at using as
+> little memory and doing as little work per frame as possible. It looks the same and has the
+> same features, plus [Back returns to the last source](#back-returns-to-the-last-source).
+> See [what was rewritten and what it saves](#about-this-rewrite). It has not been run on a TV yet.
+
 https://github.com/user-attachments/assets/14fb7450-6e4e-47b5-85c6-0abd6897498d
 
 <details>
@@ -34,6 +40,7 @@ https://github.com/user-attachments/assets/14fb7450-6e4e-47b5-85c6-0abd6897498d
   - Organize apps, pin favorites and customize input names and icons.
   - Jump to a recent app or input without returning to Home. The [App Switcher](#app-switcher)
     opens as a native overlay.
+  - Press **Back** on Home to [return to the last app or input](#back-returns-to-the-last-source).
 - **Home screen**
   - Upload your photos and choose a rotation interval from 1 minute to 24 hours in **Settings → Background → Rotation**. Rotation is off by default. When enabled, it also advances once when Luma starts.
   - Use built-in Weather, [Weather Forecast](WIDGETS.md#weather-forecast), stock and crypto widgets, or build your own with the [Lua Widget SDK](WIDGETS.md).
@@ -51,7 +58,48 @@ Use the bell beside Check or Install to mute update notifications. Luma will sti
 Replay the latest feature guide under **Settings → System → What’s new** on the TV or a paired
 device. Turn off **Show What’s new updates** in the same menu to skip future guides at startup.
 
+## About this rewrite
+
+Based on Luma 3.28.0. Rewritten: text and fonts, vector artwork, image loading, translations, the
+drawing code and most of what runs every frame. Kept from upstream, with small changes: layout and
+navigation, widgets, TV services, the button mapper, the App Switcher, companion pages and installer
+scripts.
+
+| Desktop measurement           | Scene               | Upstream | This rewrite |
+| ----------------------------- | ------------------- | -------: | -----------: |
+| Heap in use once settled      | Home                |   3.5 MB |       0.4 MB |
+|                               | App library         |   3.9 MB |       0.5 MB |
+|                               | Settings in Chinese |  23.9 MB |       0.8 MB |
+| Peak heap while starting      | Home                |  23.3 MB |      17.1 MB |
+| Allocations per redrawn frame | Home                |      586 |           88 |
+|                               | App library         |    1,007 |          123 |
+| CPU instructions per frame    | Home                |     567k |         349k |
+|                               | App library         |   1,198k |         800k |
+| Image and card textures       | App library         |  31.7 MB |      13.4 MB |
+
+Measured on a desktop with software rendering, on the same scenes and settings. They compare the two
+versions; they are **not TV measurements**. Instructions are for the main thread, without the graphics
+driver. Frame times on the desktop were about the same, because software rendering dominates them.
+
+Screenshots of 14 scenes differ from upstream by at most 2 of 255 levels in any colour channel, apart
+from the new row in Settings.
+
+- **Fonts and logos are mapped, not loaded.** They are stored in the form they are used in, so the
+  system can share and drop their pages. An open Chinese font no longer costs about 20 MB.
+- **Graphics memory:** smaller vertices, one shared index buffer, small card surfaces, and app icons
+  that live on the GPU only.
+- **Per frame:** labels, translations and file paths are shared instead of copied, and the data for
+  paired devices is only gathered while Device Pairing is on.
+- **In the background:** ten seconds after you open an app, Luma gives back everything the Home
+  screen on display does not need.
+
+The trade-off is a larger download: fonts are stored for direct access rather than for size.
+The IPK is 24.1 MB instead of 19.6 MB.
+
 ## Compatibility
+
+The reports below are for upstream Luma. This rewrite keeps its app ID, TV integration and webOS
+build, but nobody has confirmed it on these models yet.
 
 Luma targets rooted LG TVs running **webOS 4 or newer**. Support for replacing LG Home varies
 by model and firmware.
@@ -154,7 +202,12 @@ by model and firmware.
 
 ## Installation
 
-### Homebrew Channel
+This fork has no prebuilt releases yet. To run the rewrite, [build it from source](#development) and
+install the IPK manually as described below. **The Luma in Homebrew Channel is upstream's version.**
+Both use the app ID `com.ecklf.luma`, so one replaces the other and your settings carry over. The
+in-app updater looks for releases of this fork only.
+
+### Homebrew Channel (upstream version)
 
 1. Give Homebrew Channel root access. On webOS 26, use version **0.8.0 or newer**.
 2. Find **Luma** in the default [webOS Homebrew apps repository](https://github.com/webosbrew/apps-repo) and select **Install**.
@@ -165,8 +218,8 @@ We recommend enabling **Quick Start+** if your TV supports it.
 <details>
 <summary>Install an IPK manually with webOS Dev Manager or SSH</summary>
 
-Download the ARM IPK from [Releases](https://github.com/ecklf/lg-luma/releases/latest) or
-[build it from source](#development). Homebrew Channel still needs root access.
+[Build the ARM IPK from source](#development), or download one from
+[Releases](https://github.com/paxthemax/lg-luma/releases) once this fork has any. Homebrew Channel still needs root access.
 
 ### webOS Dev Manager
 
@@ -401,6 +454,17 @@ script and clears the Luma shortcut unless there's a conflict. Other mappings st
 
 </details>
 
+### Back returns to the last source
+
+On the Home screen, press **Back** once to return to the app or HDMI input you came from. If a menu
+is open, Back closes it first. From the app library or Settings, the first press goes Home.
+
+Luma asks the TV for its recent apps and inputs, as the App Switcher does. If the TV does not answer,
+it uses the last app or input you opened from Luma. Holding Back does not trigger this, so it can still open the App Switcher.
+
+To turn this off, use **Settings → General → Back on Home returns to last source** on the TV or a
+paired device.
+
 ### App Switcher
 
 After a fresh [mapper setup](#remap-buttons), hold **Back** for more than a second to open the
@@ -529,6 +593,7 @@ See the [development guide](development.md) for controls, tests, rendering and
 
 ## License
 
-Luma's code is licensed under [MIT](license).
+Luma was created by [ecklf](https://github.com/ecklf/lg-luma) and its contributors. The original code
+and this rewrite are licensed under [MIT](license).
 
 Third-party icons, fonts, and other assets have their own licenses; see [Attributions](assets/attributions.txt).

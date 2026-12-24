@@ -6,7 +6,8 @@
 Cargo.toml / Cargo.lock       Rust workspace and pinned dependencies
 src/                         Rust launcher, platform adapter and GLES2 shaders
 assets/                      Editable SVGs, fonts, wallpapers, translations and artwork metadata
-vector-geometry/             Shared fill tessellation and vector boundary coverage
+vector-geometry/             Shared fill tessellation, vector boundary coverage and mesh format
+glyph-pack/                  Font format: host-side packer and the reader the app maps
 tools/vector-assets/         Host-only SVG compiler
 tools/                       Asset preparation, SDK/runtime setup, packaging and release feed
 tests/                       Desktop rendering and mocked HTTP smoke scripts
@@ -141,19 +142,17 @@ backend. Avoid copying the whole SDK library directory or the TV's graphics driv
 
 Release builds use full link-time optimization, one codegen unit and stripped symbols.
 `pnpm build` selects Thumb-2 instructions on Cortex-A9 and defaults to `opt-level = "z"`
-for webOS. The gnueabi calling convention and VFP baseline are unchanged. The font parser,
-glyph tessellator and fast preview JPEG encoder retain level 3. Desktop releases keep the
+for webOS. The gnueabi calling convention and VFP baseline are unchanged. The glyph reader and
+tessellator, Zstandard decoder and fast preview JPEG encoder retain level 3. Desktop releases keep the
 default speed optimization. Full LTO can increase release link time and memory use.
 Panic unwinding is retained because Luna subscription callbacks recover from handler panics.
 
-`build.rs` compresses the translation catalog and companion HTML, CSS and JavaScript into
-Cargo's output directory. Translations decode once on first use; the companion workers
-decode individual assets on demand and send the original bytes. When adding a page asset,
+`build.rs` compresses the companion HTML, CSS and JavaScript into Cargo's output directory; the
+companion workers decode individual assets on demand and send the original bytes. It writes the
+translation catalog as constant tables instead, found by hash and paged in as they are read. When adding a page asset,
 update both the build list and the explicit routes in `src/bundle.rs`.
 
-The runtime font parser enables only `std` and `variable-fonts`. Character maps, metrics,
-legacy `kern` tables and glyph outlines remain available, including variable-font outlines.
-The renderer does not use glyph names or the optional OpenType/Apple shaping tables.
+Only the asset compiler and tests parse TTF files; the app reads the generated glyph packs.
 
 Compare sizes using the same pinned toolchain, target, features and build environment on
 both revisions. For TV measurements, run `pnpm build`, then measure
@@ -431,7 +430,7 @@ frame from ~1370 ms to ~800 ms after launch: renderer creation fell from ~245 ms
 
 The first inventory queues the dock's surfaces on the same workers. Decoded images of 512×512
 pixels or more (wallpapers, glass atlases) are kept in `image-cache` beside preferences as raw
-RGBA, keyed by path, file size and modification time, at most four files. On the same TV this
+RGBA behind a short header, mapped rather than read back, keyed by path, file size and modification time, at most four files. On the same TV this
 moved a cold boot's first frame from ~1060 ms to ~910 ms.
 
 ### Documentation screenshots
@@ -526,11 +525,18 @@ captures the default arrangement, an alternate arrangement, the grid manager, ac
 | OK / Enter                | Activate on release                                                          |
 | Hold OK for 600 ms        | Open app options, including Move for saved favorites                         |
 | OK or Back in move mode   | Finish reordering without launching                                          |
-| Escape / Back / Backspace | Parent navigation or overlay dismissal                                       |
+| Escape / Back / Backspace | Parent navigation or overlay dismissal; on bare Home, the last app or input  |
 | F8 (desktop)              | Preview the app switcher                                                     |
 | Menu / M / right-click    | App or background options side popup                                         |
 | Pointer / wheel           | Hover, click, hold and scrolling                                             |
 | F5                        | Refresh inventory                                                            |
+
+On Home with no menu open and nothing being moved, a short Back press returns to what the TV showed
+before Luma: the newest app or input in the system history the App Switcher also reads, or else the
+last one Luma opened itself. It acts on release, so holding Back still opens the App Switcher.
+**General → Back on Home returns to last source** turns this off (`back_to_source`, default `true`,
+also for existing preferences). The desktop preview only names the app. History and the launch are
+covered with recorded replies, not on a TV.
 
 Backspace deletes while editing. Native Back uses SDL's webOS-specific keycode. Back dismisses
 the keyboard first; Weather Location then returns to its parent Location row, HDMI choices to
@@ -819,7 +825,8 @@ System text events update app/location queries; Done/Back stops editing and rest
 
 Configure **Remote → Open App Switcher with** on the TV or paired device.
 Fresh mapper installations default to a long Back press. Existing mappings remain intact.
-Single Back navigates or dismisses the active overlay. The launcher has no local hold timer.
+Single Back navigates or dismisses the active overlay, and leaves a bare Home for the last source.
+Luma ignores a Back held for a second or longer there; the mapper detects the hold itself.
 See the [single-IPK overlay](docs/integrated-switcher.md) for launch parameters and TV checks.
 While recent apps load, three fixed-size rounded bars pulse in brightness at the center of the shelf.
 Fast reads skip the indicator, and Reduced motion keeps it static. Empty and unavailable histories
@@ -1126,8 +1133,8 @@ jailed app cannot read an asset directly, the native process calls Homebrew Chan
 image bytes without changing filesystem permissions. Elevated icon reads are cached in
 `icon-cache` beside preferences, keyed by app ID, version and icon paths. PNG, JPEG and WebP
 are supported; runtime SVG parsing is not required. Source files are limited to 512 KiB and
-2048×2048 pixels; decoded icons are at most 256×256 with a 16 MiB/256-entry CPU cache. GPU uploads
-stay on the SDL thread and share the existing 48 MiB texture cache. Pending/unavailable icons do
+2048×2048 pixels; decoded icons are at most 256×256 with a 16 MiB/256-entry cache. Their pixels
+move to the GPU on first use, on the SDL thread, without leaving a CPU copy behind. Pending/unavailable icons do
 not block input, and failures are cached until inventory is refreshed.
 
 Inventory also refreshes at startup and whenever the window becomes visible. Decoded icons are
@@ -1172,20 +1179,28 @@ SVG-backed demo cards: a blue/cyan TV display with a live indicator, and a match
 navigation pointer. Both are original Luma vector artwork. `Brand::artwork_size()` sets optical sizing per brand, keeping heavy wordmarks
 such as Hulu, Joyn and Plex closer to the visual weight of Apple TV, YouTube, Das Erste and ARTE.
 
-Text reads the bundled TTF's advances, kerning and line metrics lazily. Only needed glyph outlines
-are tessellated in font-em coordinates. Complete text runs are cached in static GPU buffers,
-independent of position/color, avoiding a draw call per letter. Font em sizes round down to whole
+Asset generation turns each static TTF into a glyph pack (`font-*.glyphs`, written by
+`glyph-pack/`): sorted characters, their advances, and outlines in blocks of 32 glyphs, each block
+its own Zstandard frame. The app maps the file read-only and inflates one block at a time, so an
+open font costs page cache rather than heap, including the Chinese and Korean faces. The packer
+replays every outline and refuses a font it cannot store exactly, or one with kerning, which none
+of the packaged faces have. Layout and rendering read advances from the same packs.
+
+Only needed glyph outlines are tessellated, in font-em coordinates. Complete text runs are cached
+in static GPU buffers, independent of position/color, avoiding a draw call per letter. Font em sizes round down to whole
 physical pixels before computing metrics, wrapping and outline scaling; the effective logical
 size keys the run cache, including across drawable-density changes. Rounding down preserves
 the view's fitted text bounds; optical-font selection remains unchanged. `LUMA_FONT_SIZE_SNAP=0`
 restores fractional sizes for comparison; diagnostics expose `font_size_snapping`. CJK fonts open
-only when needed. Each Chinese and Korean weight is a checksummed Zstandard frame containing
-the static TTF. The renderer inflates the selected weight once, with a 16 MiB output limit.
-There are no glyph bitmap atlases or full-font mesh exports.
+only when needed. There are no glyph bitmap atlases or full-font mesh exports.
 
-The vector compiler stores exact vertex attributes once and writes byte planes and delta-coded
-16-bit indices (`LUMAVEC2`). It verifies the triangle stream bit-for-bit with the runtime decoder.
-Meshes too large for 16-bit indices or smaller without indexing retain `LUMAVEC1`.
+The vector compiler writes meshes in the layout the GPU reads (`LUMAVEC3`): 24-byte vertices with
+float positions, a 1/8192-step antialiasing offset and 16-bit colour channels, then 16-bit indices.
+The app maps the file and uploads straight from it, with no decoding or copy on the heap.
+
+Paint quads are four vertices each and share one static index buffer. Text vertices are 16 bytes
+with multisampling and 28 with the antialiasing fringe, which only analytic mode needs. Its shader
+variant is compiled on first use.
 
 MSAA mode requests 4× MSAA, with 2×/single-sample fallbacks if EGL rejects a configuration.
 Analytic mode requests a single-sample window. Multisampled text draws
@@ -1203,10 +1218,19 @@ Inspect the greeting stems and small date at native size and nearest-neighbour e
 Whole-pixel em sizing is not stem hinting and does not guarantee integer-width stems or
 resolve icon filtering; desktop renders do not establish a TV sharpness improvement.
 
-Glyph geometry has an 8 MiB/4096-entry CPU cache target and text runs a 32 MiB/512-entry GPU
+Glyph geometry has a 2 MiB/4096-entry CPU cache target and text runs a 16 MiB/512-entry GPU
 target. Eviction preserves the current frame, which can temporarily exceed those targets.
 Raster artwork has a 48 MiB cache budget. Diagnostics include geometry bytes, triangles, draw
 calls and missing/failed artwork/glyphs. Idle screens draw on demand; VSync paces animation.
+
+Drawing commands and focus targets hold their text as `SmallStr`: a pointer into the read-only
+translation tables, up to 22 bytes in place, or a shared allocation. Translations themselves are
+compiled into those tables by `build.rs`, so no message is parsed or copied at startup.
+
+Ten seconds after Luma's window is hidden, it drops textures, text and glyphs the last frame did
+not use and returns the freed memory (`src/memory.rs`). Coming back draws that frame from what was
+kept and prepares the drawer and Settings again while idle. The scripted `release` action does the
+same on a desktop. Companion page data is only gathered while Device Pairing access is on.
 
 ## Resolution and profiling
 
@@ -1693,7 +1717,7 @@ pnpm dev --test-whats-new --preferences "$preview/preferences.json"
 ## Update availability
 
 On interactive desktop or TV startup a separate worker checks
-`https://github.com/ecklf/lg-luma/releases/latest/download/repo.json` once per process automatically.
+`https://github.com/paxthemax/lg-luma/releases/latest/download/repo.json` once per process automatically.
 **Settings → System → Check again** retries on the same worker, with one request in flight at a time.
 It only reads the `com.ecklf.luma` package/manifest version and compares numeric major/minor/patch
 components with the compiled version. Equal, older, malformed or prerelease versions do not offer
@@ -1865,7 +1889,7 @@ asset. Homebrew Channel prefers this HTML description when the URL is present. C
 HTML alongside the feed and IPK, so the feed and its description must be published together.
 The generator also writes `dist/com.ecklf.luma.manifest.json`, containing exactly the app manifest
 embedded in `repo.json`. CI publishes it with every release for the central webOS Homebrew repository's
-`manifestUrl`, using `https://github.com/ecklf/lg-luma/releases/latest/download/com.ecklf.luma.manifest.json`.
+`manifestUrl`, using `https://github.com/paxthemax/lg-luma/releases/latest/download/com.ecklf.luma.manifest.json`.
 This standalone manifest is not a replacement for the custom repository's `repo.json` feed.
 
 Key modules: `state.rs` focus/preferences, `view.rs` geometry, `renderer.rs` GPU caches/draws,
