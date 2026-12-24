@@ -566,6 +566,8 @@ pub struct Preferences {
     pub switcher_style: SwitcherStyle,
     pub switcher_clock: bool,
     pub ui_sounds: bool,
+    /// Back with nothing left to close on Home opens the app or input shown before Luma.
+    pub back_to_source: bool,
     pub show_seconds: bool,
     pub show_greeting: bool,
     pub greeting_name: String,
@@ -652,6 +654,7 @@ impl Default for Preferences {
             switcher_style: SwitcherStyle::default(),
             switcher_clock: false,
             ui_sounds: false,
+            back_to_source: true,
             show_seconds: false,
             show_greeting: true,
             greeting_name: String::new(),
@@ -677,6 +680,45 @@ impl Default for Preferences {
             guest_wifi_password: String::new(),
             tv_remote: false,
         }
+    }
+}
+
+/// Orders text by its lowercase form without building it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct CaseFolded<'a>(&'a str);
+
+impl Ord for CaseFolded<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Nearly every title: compare plain letters up to the first difference.
+        let (a, b) = (self.0.as_bytes(), other.0.as_bytes());
+        let mut both = a.iter().zip(b);
+        let plain = loop {
+            match both.next() {
+                Some((a, b)) if a.is_ascii() && b.is_ascii() => {
+                    let order = a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase());
+                    if order.is_ne() {
+                        break Some(order);
+                    }
+                }
+                Some(_) => break None,
+                None => break Some(a.len().cmp(&b.len())),
+            }
+        };
+        if let Some(order) = plain {
+            return order;
+        }
+        // The lowercase of a final Σ depends on the letters around it.
+        if self.0.contains('Σ') || other.0.contains('Σ') {
+            return self.0.to_lowercase().cmp(&other.0.to_lowercase());
+        }
+        let [a, b] = [self.0, other.0].map(|text| text.chars().flat_map(char::to_lowercase));
+        a.cmp(b)
+    }
+}
+
+impl PartialOrd for CaseFolded<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -902,12 +944,15 @@ impl Preferences {
         true
     }
 
-    pub fn app_sort_key<'a>(&self, app: &'a App) -> (std::cmp::Reverse<u64>, String, &'a str) {
+    pub fn app_sort_key<'a>(
+        &self,
+        app: &'a App,
+    ) -> (std::cmp::Reverse<u64>, CaseFolded<'a>, &'a str) {
         let count = match self.app_sorting {
             AppSorting::Alphabetical => 0,
             AppSorting::Usage => self.app_launch_counts.get(&app.id).copied().unwrap_or(0),
         };
-        (std::cmp::Reverse(count), app.title.to_lowercase(), &app.id)
+        (std::cmp::Reverse(count), CaseFolded(&app.title), &app.id)
     }
 
     pub fn weather_visible(&self) -> bool {
@@ -1058,30 +1103,43 @@ impl Preferences {
     }
 
     pub fn favorites(&self, apps: &[App]) -> Vec<String> {
-        self.favorites.clone().unwrap_or_else(|| {
-            let mut ids = Vec::new();
-            for brand in [
-                "netflix",
-                "youtube",
-                "apple-tv",
-                "disney-plus",
-                "prime-video",
-                "live-tv",
-            ] {
-                if let Some(app) = apps.iter().find(|app| app.brand == brand) {
-                    ids.push(app.id.clone());
-                }
+        let ids = self.favorite_ids(apps);
+        ids.into_iter().map(str::to_owned).collect()
+    }
+
+    pub fn is_favorite(&self, apps: &[App], id: &str) -> bool {
+        match &self.favorites {
+            Some(favorites) => favorites.iter().any(|favorite| favorite == id),
+            None => self.favorite_ids(apps).contains(&id),
+        }
+    }
+
+    pub fn favorite_ids<'a>(&'a self, apps: &'a [App]) -> Vec<&'a str> {
+        if let Some(favorites) = &self.favorites {
+            return favorites.iter().map(String::as_str).collect();
+        }
+        let mut ids = Vec::with_capacity(6);
+        for brand in [
+            "netflix",
+            "youtube",
+            "apple-tv",
+            "disney-plus",
+            "prime-video",
+            "live-tv",
+        ] {
+            if let Some(app) = apps.iter().find(|app| app.brand == brand) {
+                ids.push(app.id.as_str());
             }
-            for app in apps {
-                if ids.len() >= 6 {
-                    break;
-                }
-                if !ids.contains(&app.id) {
-                    ids.push(app.id.clone());
-                }
+        }
+        for app in apps {
+            if ids.len() >= 6 {
+                break;
             }
-            ids
-        })
+            if !ids.contains(&app.id.as_str()) {
+                ids.push(&app.id);
+            }
+        }
+        ids
     }
 
     pub fn shortcut(&self, index: u8) -> Option<&CustomTile> {

@@ -1,17 +1,37 @@
 //! Bundled translations, including Simplified and Traditional Chinese.
 use serde::{Deserialize, Deserializer, Serialize};
-use std::{collections::BTreeMap, sync::OnceLock};
 use time::OffsetDateTime;
+
+include!("catalog_hash.rs");
+include!(concat!(env!("OUT_DIR"), "/catalog.rs"));
+/// Every key and message, addressed by the packed spans in the generated tables.
+static TEXT: &str = include_str!(concat!(env!("OUT_DIR"), "/catalog.txt"));
 
 const CHINESE_WEEKDAYS: [&str; 7] = ["一", "二", "三", "四", "五", "六", "日"];
 
-type Messages = BTreeMap<String, BTreeMap<String, String>>;
-fn messages() -> &'static Messages {
-    static CATALOG: OnceLock<Messages> = OnceLock::new();
-    CATALOG.get_or_init(|| {
-        serde_json::from_slice(&crate::bundle::translations())
-            .expect("Bundled translations must be valid")
-    })
+fn span(packed: u32) -> &'static str {
+    let start = (packed >> 12) as usize;
+    &TEXT[start..start + (packed & 0xfff) as usize]
+}
+
+/// The position of `key` in the catalog.
+fn position(key: &str) -> Option<usize> {
+    let mask = INDEX.len() - 1;
+    let mut slot = catalog_hash(key) as usize & mask;
+    loop {
+        let entry = usize::from(INDEX[slot]);
+        if span(*KEYS.get(entry)?) == key {
+            return Some(entry);
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+/// The catalog's own copy of `text`, when it points into it. Lets a drawn message keep a
+/// reference to the read-only data instead of copying it.
+pub fn bundled(text: &str) -> Option<&'static str> {
+    let start = (text.as_ptr() as usize).checked_sub(TEXT.as_ptr() as usize)?;
+    TEXT.get(start..start.checked_add(text.len())?)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -129,12 +149,15 @@ impl Language {
             self.code()
         }
     }
+    /// The message in this language, else in English; an unknown key stands for itself.
     pub fn t(self, key: &str) -> &str {
-        messages()
-            .get(key)
-            .and_then(|entry| entry.get(self.code()).or_else(|| entry.get("en")))
-            .map(String::as_str)
-            .unwrap_or(key)
+        position(key).map_or(key, |key| span(SPANS[self.column() * KEYS.len() + key]))
+    }
+    fn column(self) -> usize {
+        LANGUAGES
+            .iter()
+            .position(|code| *code == self.code())
+            .expect("Every language has messages")
     }
     pub fn format(self, key: &str, values: &[(&str, &str)]) -> String {
         let mut value = self.t(key).to_owned();
@@ -875,16 +898,18 @@ mod tests {
             "/assets/fonts/noto-sans-sc.ttf"
         ))
         .unwrap();
-        let font = crate::font::Font::from_bytes(bytes).unwrap();
+        let font = luma_glyph_pack::pack(&bytes)
+            .and_then(|pack| luma_glyph_pack::Font::new(luma_glyph_pack::Bytes::Owned(pack)))
+            .unwrap();
         let extra = "繁體中文一二三四五六日月星期上午下午";
-        for character in super::messages()
+        for character in source()
             .values()
             .flat_map(|entry| entry["zh-tw"].chars())
             .chain(extra.chars())
         {
             if ('\u{3000}'..='\u{9fff}').contains(&character) {
                 assert_ne!(
-                    font.lookup_glyph_index(character),
+                    font.glyph(character),
                     0,
                     "Missing Traditional Chinese glyph {character}"
                 );
@@ -924,9 +949,32 @@ mod tests {
         }
     }
     use super::*;
+
+    type Messages = std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
+
+    /// The editable source the build script compiles into the read-only catalog.
+    fn source() -> Messages {
+        serde_json::from_str(include_str!("../assets/messages.json")).unwrap()
+    }
+
+    #[test]
+    fn the_compiled_catalog_returns_every_source_message_without_copying() {
+        for (key, entry) in &source() {
+            for language in Language::ALL {
+                let message = language.t(key);
+                assert_eq!(message, entry[language.code()], "{key}");
+                assert!(std::ptr::eq(message, bundled(message).unwrap()));
+            }
+        }
+        for unknown in ["", "no such message", "homeX", "è"] {
+            assert_eq!(Language::De.t(unknown), unknown);
+            assert!(bundled(unknown).is_none() || unknown.is_empty());
+        }
+    }
+
     #[test]
     fn every_message_has_all_languages_and_no_empty_values() {
-        for (key, entry) in messages() {
+        for (key, entry) in &source() {
             for language in Language::ALL {
                 assert!(
                     !entry
@@ -951,7 +999,7 @@ mod tests {
                 .collect()
         }
 
-        for (key, entry) in messages() {
+        for (key, entry) in &source() {
             let expected = placeholders(&entry["en"]);
             for language in Language::ALL {
                 assert_eq!(
@@ -1273,13 +1321,15 @@ mod tests {
             "/assets/fonts/noto-sans-sc.ttf"
         ))
         .unwrap();
-        let font = crate::font::Font::from_bytes(bytes).unwrap();
+        let font = luma_glyph_pack::pack(&bytes)
+            .and_then(|pack| luma_glyph_pack::Font::new(luma_glyph_pack::Bytes::Owned(pack)))
+            .unwrap();
         let start = OffsetDateTime::parse(
             "2026-01-01T09:05:00+02:00",
             &time::format_description::well_known::Rfc3339,
         )
         .unwrap();
-        let mut text: String = messages()
+        let mut text: String = source()
             .values()
             .map(|entry| entry["bg"].as_str())
             .collect();
@@ -1294,7 +1344,7 @@ mod tests {
         // this font's bundled subset (code points below U+A000), which must cover it.
         for character in text.chars().filter(|character| !character.is_ascii()) {
             assert_ne!(
-                font.lookup_glyph_index(character),
+                font.glyph(character),
                 0,
                 "Missing Bulgarian glyph {character}"
             );

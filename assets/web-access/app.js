@@ -3450,7 +3450,11 @@ function sections() {
         choiceRow('switcher_style', l.switcherAnimation),
         toggleRow('switcher_clock', l.switcherClock),
       ),
-      group(null, toggleRow('reduced_motion', l.reducedMotion)),
+      group(
+        null,
+        toggleRow('back_to_source', l.backToSource),
+        toggleRow('reduced_motion', l.reducedMotion),
+      ),
     ],
     controlCenter: controlCenterSection,
     apps: appsSection,
@@ -3612,6 +3616,7 @@ function changeMany(values) {
         'update_notifications',
         'switcher_style',
         'switcher_clock',
+        'back_to_source',
       ].includes(key);
       const route = explicit ? `api/settings?change=${key}` : 'api/settings';
       const result = await call(route, next);

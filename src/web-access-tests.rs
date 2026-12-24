@@ -927,17 +927,38 @@ fn pairs_once_and_then_changes_settings() {
     assert_eq!(updated.switcher_clock, Some(true));
     service.acknowledge(revision);
 
+    // Back on Home is on by default; turning it off must not touch the switcher.
+    assert_eq!(settings_reply["settings"]["back_to_source"], true);
+    let route = "/api/settings?change=back_to_source";
+    let mut edit = legacy.clone();
+    edit.as_object_mut().unwrap().remove("back_to_source");
+    assert_eq!(post(route, &cookie, &edit.to_string()).0, 422);
+    for invalid in [serde_json::Value::Null, "false".into(), 0.into()] {
+        edit["back_to_source"] = invalid;
+        assert_eq!(post(route, &cookie, &edit.to_string()).0, 422);
+    }
+    edit["back_to_source"] = false.into();
+    assert_eq!(post(route, &cookie, &edit.to_string()).0, 200);
+    let Event::Settings(revision, updated) = next_event(&service) else {
+        panic!("expected Back on Home to turn off")
+    };
+    assert_eq!(updated.back_to_source, Some(false));
+    assert_eq!(updated.switcher_clock, Some(true));
+    service.acknowledge(revision);
+
     // Both stale and older pages preserve the saved values on unrelated edits.
     for omitted in [false, true] {
         if omitted {
             legacy.as_object_mut().unwrap().remove("switcher_style");
             legacy.as_object_mut().unwrap().remove("switcher_clock");
+            legacy.as_object_mut().unwrap().remove("back_to_source");
         }
         let (status, _, body) = post("/api/settings", &cookie, &legacy.to_string());
         assert_eq!(status, 200);
         let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(reply["settings"]["switcher_style"], "cover_flow");
         assert_eq!(reply["settings"]["switcher_clock"], true);
+        assert_eq!(reply["settings"]["back_to_source"], false);
         assert!(service.receiver.try_recv().is_err());
     }
 

@@ -148,18 +148,149 @@ fn native_back_and_exit_survive_an_unmapped_or_layout_dependent_keycode() {
 }
 
 #[test]
-fn short_back_from_other_pages_returns_home_without_opening_recents() {
+fn short_back_from_other_pages_returns_home_and_then_leaves_for_the_last_source() {
     for page in [1, 2] {
         let mut state = ready();
         state.open(page);
+        assert!(!state.back_leaves());
         assert!(state.back().is_empty());
         assert_eq!(state.page, Page::Home);
+        assert!(state.back_leaves());
+        // Back itself only ever closes things: many places call it for that.
         let focus = state.focus.clone();
         for _ in 0..2 {
             assert!(state.back().is_empty());
             assert_eq!(state.focus, focus);
         }
     }
+}
+
+#[test]
+fn back_closes_or_cancels_first_and_leaves_only_a_bare_home() {
+    let mut state = ready();
+    assert!(state.back_leaves());
+    state.overlay = Some(crate::state::Overlay::Settings);
+    assert!(!state.back_leaves());
+    state.back();
+    assert!(state.back_leaves());
+    state.moving = Some(state.inventory.apps[0].id.clone());
+    assert!(!state.back_leaves());
+    state.back();
+    assert!(state.back_leaves());
+    // One launch at a time.
+    state.launching = true;
+    assert!(!state.back_leaves());
+    state.launching = false;
+    state.preferences.back_to_source = false;
+    assert!(!state.back_leaves());
+}
+
+#[test]
+fn back_leaves_home_on_release_and_a_long_press_does_not() {
+    use crate::BackPress;
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let mut state = ready();
+    let press = BackPress::down(&state, start).unwrap();
+    assert!(press.leaves(&state, start + Duration::from_millis(80)));
+    assert!(press.leaves(&state, start + Duration::from_millis(999)));
+    assert!(!press.leaves(&state, start + Duration::from_secs(1)));
+    // Something opened while the button was down.
+    state.overlay = Some(crate::state::Overlay::Settings);
+    assert!(!press.leaves(&state, start + Duration::from_millis(80)));
+    // The press that closes a menu or a page never leaves as well.
+    assert!(BackPress::down(&state, start).is_none());
+    state.back();
+    state.open(2);
+    assert!(BackPress::down(&state, start).is_none());
+}
+
+#[test]
+fn the_last_source_is_the_newest_app_or_input_and_never_luma() {
+    let history = |ids: &[&str]| {
+        let entries: Vec<_> = ids.iter().map(|id| json!({"appId": id})).collect();
+        Ok(json!({"returnValue": true, "recentsAppList": entries}))
+    };
+    let reopened = |known: Option<&str>, history| {
+        let mut opened = None;
+        let result = recents::reopen(known.map(str::to_owned), history, |id| {
+            opened = Some(id.to_owned());
+            Ok(())
+        });
+        assert_eq!(result.as_ref().ok().cloned().flatten(), opened);
+        result
+    };
+    let some = |id: &str| Ok(Some(id.to_owned()));
+    let luma = crate::platform::APP_ID;
+    assert_eq!(
+        reopened(None, history(&[luma, "com.webos.app.hdmi2", "netflix"])),
+        some("com.webos.app.hdmi2")
+    );
+    assert_eq!(
+        reopened(
+            Some("youtube.leanback.v4"),
+            history(&[crate::platform::HOME_ID, "netflix"])
+        ),
+        some("netflix")
+    );
+    // Without a usable history, what Luma opened last.
+    assert_eq!(reopened(Some("netflix"), history(&[luma])), some("netflix"));
+    assert_eq!(
+        reopened(Some("luma.usb.sda1"), Err("denied".into())),
+        some("luma.usb.sda1")
+    );
+    assert_eq!(reopened(None, history(&[])), Ok(None));
+    assert_eq!(reopened(None, Err("denied".into())), Err("denied".into()));
+    assert!(recents::reopen(None, history(&["netflix"]), |_| Err("busy".into())).is_err());
+}
+
+#[test]
+fn returning_to_the_last_source_reports_back_and_counts_no_launch() {
+    let mut state = ready();
+    let id = state.inventory.apps[0].id.clone();
+    let title = state.inventory.apps[0].title.clone();
+    crate::last_source_opened(&mut state, true, Ok(Some(id.clone())));
+    assert!(state.notice.is_none());
+    assert!(state.preferences.app_launch_counts.is_empty());
+    crate::last_source_opened(&mut state, false, Ok(Some(id)));
+    assert!(state.notice.as_ref().unwrap().0.contains(&title));
+    crate::last_source_opened(&mut state, true, Ok(None));
+    assert_eq!(
+        state.notice.as_ref().unwrap().0,
+        "There’s no recent app or input to return to."
+    );
+    crate::last_source_opened(&mut state, true, Err("busy".into()));
+    assert_eq!(
+        state.notice.as_ref().unwrap().0,
+        "This app couldn’t be opened."
+    );
+}
+
+#[test]
+fn returning_to_the_last_source_is_on_unless_turned_off_in_settings() {
+    use crate::model::Preferences;
+    use crate::state::{BACK_TO_SOURCE_SETTING, Effect, Target};
+    assert!(Preferences::default().back_to_source);
+    let mut older: Preferences = serde_json::from_value(json!({"hour_24": true})).unwrap();
+    older.sanitize();
+    assert!(older.back_to_source);
+    let mut state = ready();
+    state.open(2);
+    state.focus = Target::Setting(BACK_TO_SOURCE_SETTING);
+    assert!(controls(&state).iter().any(|c| c.target == state.focus));
+    assert_eq!(state.activate(), [Effect::Save]);
+    assert!(!state.preferences.back_to_source);
+    let saved = serde_json::to_vec(&state.preferences).unwrap();
+    let loaded: Preferences = serde_json::from_slice(&saved).unwrap();
+    assert!(!loaded.back_to_source);
+    // Paired pages change it only when they say so.
+    let mut settings = crate::web_settings::Settings::of(&loaded);
+    settings.back_to_source = None;
+    state.apply_web_settings(settings.clone());
+    assert!(!state.preferences.back_to_source);
+    settings.back_to_source = Some(true);
+    assert_eq!(state.apply_web_settings(settings), [Effect::Save]);
+    assert!(state.preferences.back_to_source);
 }
 
 #[test]

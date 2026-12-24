@@ -27,9 +27,9 @@ fn app_navigation_wraps_in_list_order_and_reveals_both_ends() {
             .iter()
             .map(|app| {
                 if dock {
-                    Target::DockApp(app.id.clone())
+                    Target::DockApp(app.id.as_str().into())
                 } else {
-                    Target::App(app.id.clone())
+                    Target::App(app.id.as_str().into())
                 }
             })
             .collect();
@@ -73,9 +73,9 @@ fn app_navigation_with_one_or_no_apps_stays_valid() {
         state.inventory.apps.truncate(1);
         state.open(page);
         let target = if page == 0 {
-            Target::App(state.inventory.apps[0].id.clone())
+            Target::App(state.inventory.apps[0].id.as_str().into())
         } else {
-            Target::DockApp(state.inventory.apps[0].id.clone())
+            Target::DockApp(state.inventory.apps[0].id.as_str().into())
         };
         state.focus = target.clone();
         for direction in [Direction::Left, Direction::Right] {
@@ -100,7 +100,7 @@ fn app_navigation_with_one_or_no_apps_stays_valid() {
             .collect(),
     );
     state.open(1);
-    let target = Target::App(state.drawer_apps()[0].id.clone());
+    let target = Target::App(state.drawer_apps()[0].id.as_str().into());
     state.focus = target.clone();
     for direction in [Direction::Left, Direction::Right] {
         assert!(state.direction(direction, &controls(&state)).is_empty());
@@ -131,8 +131,8 @@ fn drawer_app_names_default_off_and_toggle_persists_with_compact_layout_restored
                 serde_json::from_value(serde_json::to_value(&state.preferences).unwrap()).unwrap();
             assert_eq!(loaded.show_drawer_app_names, enabled);
             state.open(1);
-            let first = Target::App(state.drawer_apps()[0].id.clone());
-            let next = Target::App(state.drawer_apps()[6].id.clone());
+            let first = Target::App(state.drawer_apps()[0].id.as_str().into());
+            let next = Target::App(state.drawer_apps()[6].id.as_str().into());
             state.focus = first.clone();
             let rendered = scene(&state);
             let card = rendered.require_control(&first);
@@ -175,7 +175,7 @@ fn selected_drawer_app_name_is_centered_without_changing_card_geometry() {
                 .collect();
             let before = controls(&state);
             for (id, title) in &apps {
-                state.focus = Target::App(id.clone());
+                state.focus = Target::App(id.as_str().into());
                 let rendered = scene(&state);
                 let card = rendered.require_control(&state.focus);
                 let original = before.iter().find(|c| c.target == state.focus).unwrap();
@@ -215,7 +215,7 @@ fn selected_drawer_app_name_is_centered_without_changing_card_geometry() {
                 .unwrap()
                 .title =
                 "A very long application name that cannot fit beneath a single card".into();
-            state.focus = Target::App(id.clone());
+            state.focus = Target::App(id.as_str().into());
             let rendered = scene(&state);
             assert!(rendered.draw.iter().any(|draw| matches!(draw,
                 Draw::Text(label, rect, font, _, true)
@@ -234,8 +234,8 @@ fn drawer_rows_leave_room_below_selected_app_names() {
         state.preferences.app_drawer_style = style;
         state.preferences.reduced_motion = true;
         state.open(1);
-        let first = Target::App(state.drawer_apps()[0].id.clone());
-        let next_row = Target::App(state.drawer_apps()[6].id.clone());
+        let first = Target::App(state.drawer_apps()[0].id.as_str().into());
+        let next_row = Target::App(state.drawer_apps()[6].id.as_str().into());
         state.focus = first.clone();
         let rendered = scene(&state);
         let card = rendered.require_control(&first);
@@ -273,7 +273,7 @@ fn drawer_scroll_reveals_last_app_name_with_bottom_padding() {
                 state.inventory.apps.push(app);
             }
             state.open(1);
-            state.focus = Target::App(state.drawer_apps().last().unwrap().id.clone());
+            state.focus = Target::App(state.drawer_apps().last().unwrap().id.as_str().into());
             let rendered = scene(&state);
             if wheel {
                 state.wheel_scroll(&rendered.controls, None, 0., -1000.);
@@ -317,12 +317,12 @@ fn selected_favorites_and_home_preview_do_not_get_drawer_names() {
             .find(|app| app.id == id)
             .unwrap()
             .title = "Unique favorite label".into();
-        state.focus = Target::App(id.clone());
+        state.focus = Target::App(id.as_str().into());
         assert!(!scene(&state).draw.iter().any(|draw| matches!(draw,
             Draw::Text(label, ..) if label == "Unique favorite label"
         )));
         state.open(1);
-        state.focus = Target::DockApp(id);
+        state.focus = Target::DockApp(id.into());
         assert!(!scene(&state).draw.iter().any(|draw| matches!(draw,
             Draw::Text(label, ..) if label == "Unique favorite label"
         )));
@@ -335,7 +335,7 @@ fn selected_favorites_and_home_preview_do_not_get_drawer_names() {
             .unwrap()
             .title = "Unique drawer label".into();
         state.open(0);
-        state.focus = Target::App(id);
+        state.focus = Target::App(id.into());
         assert!(!scene(&state).draw.iter().any(|draw| matches!(draw,
             Draw::Text(label, ..) if label == "Unique drawer label"
         )));
@@ -375,7 +375,15 @@ fn general_groups_drawer_settings_in_a_submenu() {
         .collect();
     assert_eq!(
         settings.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
-        [1, 4, 11, 13, crate::state::APP_SWITCHER_SETTING, 2]
+        [
+            1,
+            4,
+            11,
+            13,
+            crate::state::APP_SWITCHER_SETTING,
+            crate::state::BACK_TO_SOURCE_SETTING,
+            2
+        ]
     );
     assert!((settings[3].1 - settings[2].1 - 84.).abs() < 0.001);
     assert!(scene(&state).draw.iter().any(|draw| matches!(draw,
@@ -537,12 +545,15 @@ fn tvos_home_peeks_at_one_noninteractive_app_row_and_minimal_does_not() {
         );
         assert!(state.hit_test(&rendered.controls, 120., 1068.).is_none());
         let favorites = state.preferences.favorites.clone();
-        state.focus = Target::App(state.dock_apps()[0].id.clone());
+        state.focus = Target::App(state.dock_apps()[0].id.as_str().into());
         state.direction(Direction::Down, &rendered.controls);
         assert_eq!(state.page, crate::state::Page::Apps);
         state.back();
         assert_eq!(state.page, crate::state::Page::Home);
-        assert_eq!(state.focus, Target::App(state.dock_apps()[0].id.clone()));
+        assert_eq!(
+            state.focus,
+            Target::App(state.dock_apps()[0].id.as_str().into())
+        );
         assert_eq!(state.preferences.favorites, favorites);
     }
 }

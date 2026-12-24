@@ -3,14 +3,14 @@
 //! and the shaders start. The renderer takes a decoded image instead of decoding it, and
 //! waits only for an image that is still being decoded. After startup, `finish` drops what
 //! was not used, and workers still decoding discard their results.
-use image::RgbaImage;
+use crate::pixels::Pixels;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 enum Slot {
     Pending,
-    Ready(Option<RgbaImage>),
+    Ready(Option<Pixels>),
 }
 
 #[derive(Default)]
@@ -36,10 +36,20 @@ pub enum Kind {
     GlassAtlas,
 }
 
-fn decode_source(path: &str, kind: Kind) -> Option<RgbaImage> {
+impl Kind {
+    /// Each atlas half has a fixed sampling layout, so its size must match exactly.
+    fn accepts(self, pixels: &Pixels) -> bool {
+        use crate::glass_backdrop::{ATLAS_HEIGHT, WIDTH};
+        matches!(self, Self::Image) || (pixels.width, pixels.height) == (WIDTH, ATLAS_HEIGHT)
+    }
+}
+
+fn decode_source(path: &str, kind: Kind) -> Option<Pixels> {
     match kind {
-        Kind::Image => image::open(path).ok().map(image::DynamicImage::into_rgba8),
-        Kind::GlassAtlas => crate::glass_backdrop::load(Path::new(path)).ok(),
+        Kind::Image => image::open(path).ok().map(Pixels::from),
+        Kind::GlassAtlas => crate::glass_backdrop::load(Path::new(path))
+            .ok()
+            .map(Pixels::from),
     }
 }
 
@@ -48,11 +58,6 @@ static IMAGE_CACHE: OnceLock<PathBuf> = OnceLock::new();
 /// Images from this many pixels on are cached: wallpapers and glass atlases, not icons.
 const CACHED_PIXELS: u64 = 512 * 512;
 const CACHED_FILES: usize = 4;
-/// Enough for a 4K wallpaper, without trusting cache headers to bound allocations.
-const CACHED_BYTES: u64 = 32 * 1024 * 1024;
-const CACHED_DIMENSION: u32 = 4096;
-const MAGIC: &[u8; 8] = b"LUMARGBA";
-
 pub fn set_image_cache(directory: PathBuf) {
     let _ = IMAGE_CACHE.set(directory);
 }
@@ -73,57 +78,8 @@ fn cache_file(directory: &Path, path: &str, kind: Kind) -> Option<PathBuf> {
     Some(directory.join(format!("{:016x}.rgba", hasher.finish())))
 }
 
-fn cached_image_bytes(width: u32, height: u32, kind: Kind) -> Option<usize> {
-    if width == 0
-        || height == 0
-        || width > CACHED_DIMENSION
-        || height > CACHED_DIMENSION
-        || (matches!(kind, Kind::GlassAtlas)
-            && (width != crate::glass_backdrop::WIDTH
-                || height != crate::glass_backdrop::ATLAS_HEIGHT))
-    {
-        return None;
-    }
-    let bytes = u64::from(width)
-        .checked_mul(u64::from(height))?
-        .checked_mul(4)?;
-    (bytes <= CACHED_BYTES)
-        .then(|| usize::try_from(bytes).ok())
-        .flatten()
-}
-
-fn read_cached(file: &Path, kind: Kind) -> Option<RgbaImage> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(file).ok()?;
-    let mut header = [0; 16];
-    file.read_exact(&mut header).ok()?;
-    if &header[..8] != MAGIC {
-        return None;
-    }
-    let width = u32::from_le_bytes(header[8..12].try_into().ok()?);
-    let height = u32::from_le_bytes(header[12..16].try_into().ok()?);
-    let length = cached_image_bytes(width, height, kind)?;
-    if file.metadata().ok()?.len() != 16 + length as u64 {
-        return None;
-    }
-    let mut bytes = vec![0; length];
-    file.read_exact(&mut bytes).ok()?;
-    RgbaImage::from_raw(width, height, bytes)
-}
-
-fn write_cached(directory: &Path, file: &Path, image: &RgbaImage) {
-    if std::fs::create_dir_all(directory).is_err() {
-        return;
-    }
-    let mut bytes = Vec::with_capacity(16 + image.as_raw().len());
-    bytes.extend_from_slice(MAGIC);
-    bytes.extend_from_slice(&image.width().to_le_bytes());
-    bytes.extend_from_slice(&image.height().to_le_bytes());
-    bytes.extend_from_slice(image.as_raw());
-    // Write beside, then rename: a crash never leaves a truncated image in place.
-    let partial = file.with_extension("partial");
-    if std::fs::write(&partial, bytes).is_err() || std::fs::rename(&partial, file).is_err() {
-        let _ = std::fs::remove_file(&partial);
+fn write_cached(directory: &Path, file: &Path, image: &Pixels) {
+    if std::fs::create_dir_all(directory).is_err() || !image.write(file) {
         return;
     }
     // Keep the newest few: older wallpapers' entries are not needed again soon.
@@ -142,23 +98,23 @@ fn write_cached(directory: &Path, file: &Path, image: &RgbaImage) {
     }
 }
 
-/// Decodes an image, reusing a cached decode of large images when the file is unchanged.
-fn decode(path: &str, kind: Kind) -> Option<RgbaImage> {
+/// Decodes an image, or maps an earlier decode of a large one while its file is unchanged.
+pub fn decode(path: &str, kind: Kind) -> Option<Pixels> {
     let Some(directory) = IMAGE_CACHE.get() else {
         return decode_source(path, kind);
     };
     decode_cached(directory, path, kind)
 }
 
-fn decode_cached(directory: &Path, path: &str, kind: Kind) -> Option<RgbaImage> {
+fn decode_cached(directory: &Path, path: &str, kind: Kind) -> Option<Pixels> {
     let file = cache_file(directory, path, kind);
-    if let Some(image) = file.as_deref().and_then(|file| read_cached(file, kind)) {
-        return Some(image);
+    let cached = file.as_deref().and_then(Pixels::read);
+    if let Some(image) = cached.filter(|image| kind.accepts(image)) {
+        return Some(image.load());
     }
     let image = decode_source(path, kind)?;
     if let Some(file) = file
-        && u64::from(image.width()) * u64::from(image.height()) >= CACHED_PIXELS
-        && cached_image_bytes(image.width(), image.height(), kind).is_some()
+        && u64::from(image.width) * u64::from(image.height) >= CACHED_PIXELS
     {
         write_cached(directory, &file, &image);
     }
@@ -202,7 +158,7 @@ impl Preloader {
         }
     }
 
-    fn take(&self, path: &str) -> Option<Option<RgbaImage>> {
+    fn take(&self, path: &str) -> Option<Option<Pixels>> {
         let mut state = self.shared.state.lock().unwrap();
         loop {
             if state.finished {
@@ -257,14 +213,14 @@ fn work(shared: &Shared) {
 /// and one more is being decoded or waiting to send; dropping the receiver stops the worker.
 pub fn decode_in_background(
     paths: Vec<String>,
-) -> std::sync::mpsc::Receiver<(String, Option<RgbaImage>)> {
+) -> std::sync::mpsc::Receiver<(String, Option<Pixels>)> {
     background_decode(paths, |path| decode(path, Kind::Image))
 }
 
 fn background_decode(
     mut paths: Vec<String>,
-    mut decode: impl FnMut(&str) -> Option<RgbaImage> + Send + 'static,
-) -> std::sync::mpsc::Receiver<(String, Option<RgbaImage>)> {
+    mut decode: impl FnMut(&str) -> Option<Pixels> + Send + 'static,
+) -> std::sync::mpsc::Receiver<(String, Option<Pixels>)> {
     let mut seen = HashSet::new();
     paths.retain(|path| seen.insert(path.clone()));
     // Uploads pause during animation and while hidden. Backpressure keeps those pauses
@@ -293,7 +249,7 @@ pub fn start(paths: Vec<(String, Kind)>, threads: usize) {
 /// The preloaded image for `path`, waiting if it is still decoding. None when it was never
 /// requested or startup is over (the caller decodes it itself); Some(None) when decoding
 /// failed.
-pub fn take(path: &str) -> Option<Option<RgbaImage>> {
+pub fn take(path: &str) -> Option<Option<Pixels>> {
     PRELOAD.get()?.take(path)
 }
 
@@ -307,6 +263,11 @@ pub fn finish() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::RgbaImage;
+
+    fn same(pixels: &Pixels, image: &RgbaImage) -> bool {
+        (pixels.width, pixels.height) == image.dimensions() && pixels.bytes() == image.as_raw()
+    }
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("luma-preload-{name}-{}", std::process::id()));
@@ -336,8 +297,8 @@ mod tests {
         let (decoded_path, image) = receiver.recv_timeout(timeout).unwrap();
         assert_eq!(decoded_path, path);
         let image = image.unwrap();
-        assert_eq!(image.dimensions(), (3, 2));
-        assert_eq!(image.get_pixel(0, 0).0, [1, 2, 3, 255]);
+        assert_eq!((image.width, image.height), (3, 2));
+        assert_eq!(image.bytes()[..4], [1, 2, 3, 255]);
         let (decoded_path, image) = receiver.recv_timeout(timeout).unwrap();
         assert_eq!(decoded_path, missing);
         assert!(image.is_none());
@@ -353,7 +314,7 @@ mod tests {
         let (started, decodes) = std::sync::mpsc::channel();
         let receiver = background_decode(vec!["a".into(), "b".into(), "c".into()], move |path| {
             started.send(path.to_owned()).unwrap();
-            Some(RgbaImage::new(3, 2))
+            Some(RgbaImage::new(3, 2).into())
         });
         let timeout = std::time::Duration::from_secs(5);
         assert_eq!(decodes.recv_timeout(timeout).unwrap(), "a");
@@ -377,7 +338,7 @@ mod tests {
         let (started, decodes) = std::sync::mpsc::channel();
         let receiver = background_decode(vec!["a".into(), "b".into(), "c".into()], move |path| {
             started.send(path.to_owned()).unwrap();
-            Some(RgbaImage::new(3, 2))
+            Some(RgbaImage::new(3, 2).into())
         });
         let timeout = std::time::Duration::from_secs(5);
         assert_eq!(decodes.recv_timeout(timeout).unwrap(), "a");
@@ -405,8 +366,8 @@ mod tests {
             2,
         );
         let image = preload.take(&path).unwrap().unwrap();
-        assert_eq!(image.dimensions(), (3, 2));
-        assert_eq!(image.get_pixel(0, 0).0, [1, 2, 3, 255]);
+        assert_eq!((image.width, image.height), (3, 2));
+        assert_eq!(image.bytes()[..4], [1, 2, 3, 255]);
         assert!(preload.take(&path).is_none(), "taken images are not kept");
         assert!(matches!(preload.take(&missing), Some(None)));
         assert!(preload.take("never-requested.png").is_none());
@@ -422,42 +383,18 @@ mod tests {
         let path = source.to_string_lossy().into_owned();
         let cache = dir.join("image-cache");
         let file = cache_file(&cache, &path, Kind::Image).unwrap();
-        write_cached(&cache, &file, &image);
-        assert_eq!(read_cached(&file, Kind::Image).unwrap(), image);
+        write_cached(&cache, &file, &image.clone().into());
+        assert!(same(&Pixels::read(&file).unwrap(), &image));
         // A different kind or a changed source file has another entry.
         assert_ne!(cache_file(&cache, &path, Kind::GlassAtlas).unwrap(), file);
+        // Truncated or older data is not an image: the source is decoded and cached again.
         std::fs::write(&file, b"LUMARGBA\x01\0\0\0\x01\0\0\0").unwrap();
-        assert!(
-            read_cached(&file, Kind::Image).is_none(),
-            "truncated data is not an image"
-        );
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn invalid_cache_headers_fall_back_to_source_and_are_replaced() {
-        let dir = temp_dir("invalid-cache-headers");
-        let source = dir.join("source.png");
-        let image = RgbaImage::from_pixel(600, 500, image::Rgba([1, 2, 3, 255]));
-        image.save(&source).unwrap();
-        let path = source.to_string_lossy();
-        let cache = dir.join("image-cache");
-        std::fs::create_dir_all(&cache).unwrap();
-        let file = cache_file(&cache, &path, Kind::Image).unwrap();
-        for (width, height) in [(0u32, 0u32), (u32::MAX, u32::MAX), (4096, 4096), (1, 8192)] {
-            let mut bytes = MAGIC.to_vec();
-            bytes.extend_from_slice(&width.to_le_bytes());
-            bytes.extend_from_slice(&height.to_le_bytes());
-            std::fs::write(&file, bytes).unwrap();
-            assert!(read_cached(&file, Kind::Image).is_none());
-            assert_eq!(decode_cached(&cache, &path, Kind::Image).unwrap(), image);
-            assert_eq!(read_cached(&file, Kind::Image).unwrap(), image);
-        }
-        assert_eq!(
-            cached_image_bytes(3840, 2160, Kind::Image),
-            Some(33_177_600)
-        );
-        assert!(cached_image_bytes(1, 8192, Kind::Image).is_none());
+        assert!(Pixels::read(&file).is_none());
+        assert!(same(
+            &decode_cached(&cache, &path, Kind::Image).unwrap(),
+            &image
+        ));
+        assert!(same(&Pixels::read(&file).unwrap(), &image));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -476,13 +413,13 @@ mod tests {
         let file = cache_file(&cache, &path, Kind::GlassAtlas).unwrap();
         // Equal byte count is not enough: each atlas half has a fixed sampling layout.
         let wrong = RgbaImage::from_pixel(1920, 540, image::Rgba([4, 5, 6, 255]));
-        write_cached(&cache, &file, &wrong);
-        assert!(read_cached(&file, Kind::GlassAtlas).is_none());
-        assert_eq!(
-            decode_cached(&cache, &path, Kind::GlassAtlas).unwrap(),
-            image
-        );
-        assert_eq!(read_cached(&file, Kind::GlassAtlas).unwrap(), image);
+        write_cached(&cache, &file, &wrong.into());
+        assert!(!Kind::GlassAtlas.accepts(&Pixels::read(&file).unwrap()));
+        assert!(same(
+            &decode_cached(&cache, &path, Kind::GlassAtlas).unwrap(),
+            &image
+        ));
+        assert!(same(&Pixels::read(&file).unwrap(), &image));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

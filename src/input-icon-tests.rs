@@ -29,8 +29,8 @@ fn usb_storage_has_native_controls_icons_and_launches_without_counting_app_usage
             .iter()
             .any(|draw| matches!(draw, Draw::Text(value, ..) if value == "Movies"))
     );
-    assert!(state.has_control(&Target::Input(id.clone())));
-    state.focus = Target::Input(id.clone());
+    assert!(state.has_control(&Target::Input(id.as_str().into())));
+    state.focus = Target::Input(id.as_str().into());
     assert_eq!(state.activate(), vec![Effect::Launch(id.clone())]);
     assert!(state.record_app_launch(&id).is_empty());
 
@@ -318,7 +318,9 @@ fn input_icon_optical_sizes_preserve_centering_label_gap_and_pill_padding() {
     for (icon, _) in INPUT_ICONS {
         state.preferences.set_input_icon(&id, icon);
         let rendered = scene(&state);
-        let pill = rendered.require_control(&Target::Input(id.clone())).rect;
+        let pill = rendered
+            .require_control(&Target::Input(id.as_str().into()))
+            .rect;
         let artwork = rendered
             .draw
             .iter()

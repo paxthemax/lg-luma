@@ -569,7 +569,7 @@ fn paint_row(
                     while style.size > s.min && assets.lines(&s.value, style, width) > 2 {
                         style.size = (style.size - 1.).max(s.min);
                     }
-                    (s.value.clone(), style)
+                    (s.value.as_str().into(), style)
                 } else {
                     assets.fit_line(&s.value, style, width, if row.fit { size } else { s.min })
                 };

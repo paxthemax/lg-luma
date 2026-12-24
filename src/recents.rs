@@ -96,6 +96,26 @@ pub fn normalize(reply: &Value) -> Result<Vec<Entry>, String> {
     Ok(result)
 }
 
+/// Opens what the TV showed before Luma: the newest entry of its history, which has apps and
+/// inputs opened from anywhere. `known` is the last one Luma opened itself, for TVs that do
+/// not tell. None when there is nothing to go back to.
+pub fn reopen(
+    known: Option<String>,
+    history: Result<Value, String>,
+    open: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<Option<String>, String> {
+    let newest = history.and_then(|reply| normalize(&reply)).map(|entries| {
+        let mut ids = entries.into_iter().map(|entry| entry.app.id);
+        ids.find(|id| !crate::scroll_preview::is_placeholder(id))
+    });
+    let id = match (newest, known) {
+        (Ok(Some(id)), _) | (_, Some(id)) => id,
+        (Ok(None), None) => return Ok(None),
+        (Err(error), None) => return Err(error),
+    };
+    open(&id).map(|()| Some(id))
+}
+
 /// Desktop-only sample history. Never substituted for failed TV reads.
 pub fn demo() -> Vec<Entry> {
     // A stable sample for the guide and desktop captures, independent of inventory order.

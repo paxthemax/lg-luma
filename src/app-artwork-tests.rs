@@ -102,7 +102,7 @@ fn reset_icon_cache_runs_after_in_flight_load_and_before_new_loads() {
             }
             Some(Artwork {
                 key: String::new(),
-                pixels: RgbaImage::from_pixel(1, 1, Rgba([call as u8, 0, 0, 255])),
+                pixels: RgbaImage::from_pixel(1, 1, Rgba([call as u8, 0, 0, 255])).into(),
                 backdrop: [[0; 3]; 2],
             })
         },
@@ -122,7 +122,16 @@ fn reset_icon_cache_runs_after_in_flight_load_and_before_new_loads() {
     release.send(()).unwrap();
     poll_until(&service, || service.get(&source).is_some());
     assert_eq!(calls.load(Ordering::SeqCst), 2);
-    assert_eq!(service.get(&source).unwrap().pixels.get_pixel(0, 0)[0], 1);
+    assert_eq!(
+        service
+            .get(&source)
+            .unwrap()
+            .pixels
+            .take()
+            .unwrap()
+            .get_pixel(0, 0)[0],
+        1
+    );
     assert!(!service.cache.borrow().entries.contains_key(&queued));
 }
 
@@ -174,7 +183,7 @@ fn inventory_metadata_resolves_absolute_relative_and_manifest_fallback_paths() {
 fn supported_icons_decode_to_bounded_pixels_and_runtime_card_colours() {
     for format in [ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::WebP] {
         let artwork = decode(&encoded(format, 400, 200, [48, 80, 112, 255])).unwrap();
-        assert_eq!(artwork.pixels.dimensions(), (256, 128));
+        assert_eq!((artwork.pixels.width, artwork.pixels.height), (256, 128));
         for stop in artwork.backdrop {
             for (actual, expected) in stop.into_iter().zip([48u8, 80, 112]) {
                 assert!(actual.abs_diff(expected) <= 2);
@@ -273,7 +282,7 @@ fn transparent_edges_keep_the_logo_colour_when_scaled() {
             Rgba([0, 0, 0, 0])
         }
     });
-    let pixels = decode(&png(image)).unwrap().pixels;
+    let pixels = decode(&png(image)).unwrap().pixels.take().unwrap();
     for pixel in pixels.pixels().filter(|pixel| pixel[3] > 0) {
         assert!(pixel[0].min(pixel[1]).min(pixel[2]) >= 245, "{pixel:?}");
     }
@@ -340,7 +349,10 @@ fn local_reads_fall_back_from_a_corrupt_large_icon_to_manifest_artwork() {
             .cloned()
     })
     .unwrap();
-    assert_eq!(image.pixels.get_pixel(0, 0).0, [8, 16, 24, 255]);
+    assert_eq!(
+        image.pixels.take().unwrap().get_pixel(0, 0).0,
+        [8, 16, 24, 255]
+    );
     assert_eq!(reads[0], directory.join("appinfo.json"));
     assert!(reads.contains(&directory.join("corrupt.png")));
 }
@@ -364,7 +376,7 @@ fn refresh_discards_old_worker_results_and_reloads_changed_artwork() {
     assert!(service.get(&source).is_none());
     poll_until(&service, || service.get(&source).is_some());
     let image = service.get(&source).unwrap();
-    assert_eq!(image.pixels.get_pixel(0, 0)[0], 2);
+    assert_eq!(image.pixels.take().unwrap().get_pixel(0, 0)[0], 2);
     assert!(Arc::ptr_eq(&image, &service.get(&source).unwrap()));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
@@ -422,7 +434,16 @@ fn a_refresh_keeps_unchanged_icons_and_reads_updated_apps_again() {
     assert_ne!(installed, updated);
     assert!(service.get(&updated).is_none());
     poll_until(&service, || service.get(&updated).is_some());
-    assert_eq!(service.get(&updated).unwrap().pixels.get_pixel(0, 0)[0], 2);
+    assert_eq!(
+        service
+            .get(&updated)
+            .unwrap()
+            .pixels
+            .take()
+            .unwrap()
+            .get_pixel(0, 0)[0],
+        2
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
@@ -475,7 +496,7 @@ fn hundreds_of_apps_stay_within_the_cache_bounds_across_refreshes() {
     let service = Service::with_loader(true, |_| {
         Some(Artwork {
             key: String::new(),
-            pixels: RgbaImage::new(256, 256),
+            pixels: RgbaImage::new(256, 256).into(),
             backdrop: [[20; 3]; 2],
         })
     });
@@ -494,7 +515,7 @@ fn hundreds_of_apps_stay_within_the_cache_bounds_across_refreshes() {
         .entries
         .values()
         .filter_map(|entry| entry.image.as_ref()?.as_ref())
-        .map(|image| image.pixels.as_raw().len())
+        .map(|image| image.pixels.bytes())
         .sum();
     assert!(bytes <= CACHE_BYTES);
     assert!(cache.entries.len() <= CACHE_ENTRIES);
@@ -505,7 +526,7 @@ fn decoded_cache_evicts_old_icons_when_scrolling_through_many_apps() {
     let service = Service::with_loader(true, |_| {
         Some(Artwork {
             key: String::new(),
-            pixels: RgbaImage::new(256, 256),
+            pixels: RgbaImage::new(256, 256).into(),
             backdrop: [[20; 3]; 2],
         })
     });
@@ -521,7 +542,7 @@ fn decoded_cache_evicts_old_icons_when_scrolling_through_many_apps() {
         .entries
         .values()
         .filter_map(|entry| entry.image.as_ref()?.as_ref())
-        .map(|image| image.pixels.as_raw().len())
+        .map(|image| image.pixels.bytes())
         .sum();
     assert!(bytes <= CACHE_BYTES);
     assert!(
@@ -564,7 +585,8 @@ fn grid_and_options_use_matching_adaptive_hearts_without_a_backing_circle() {
         let assets = crate::view::Assets {
             root: PathBuf::new(),
             version: "test".into(),
-            metrics: Default::default(),
+            fonts: Default::default(),
+            paths: Default::default(),
             artwork: Service::with_loader(true, move |_| {
                 decode(&encoded(ImageFormat::Png, 32, 32, pixel))
             }),
@@ -627,7 +649,8 @@ fn visible_cards_switch_from_fallback_to_a_single_composited_installed_surface()
     let assets = crate::view::Assets {
         root: PathBuf::new(),
         version: "test".into(),
-        metrics: Default::default(),
+        fonts: Default::default(),
+        paths: Default::default(),
         artwork: Service::with_loader(true, |_| {
             decode(&encoded(ImageFormat::Png, 32, 32, [24, 40, 56, 255]))
         }),

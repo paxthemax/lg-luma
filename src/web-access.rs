@@ -380,8 +380,8 @@ impl Service {
         })
     }
 
-    /// Called every frame: whether web access is on, whether the pairing dialog is showing,
-    /// and the TV's current settings for pages that load next.
+    /// Called every frame while web access is on: whether the pairing dialog is showing, and
+    /// the TV's current settings for pages that load next.
     pub fn sync(&mut self, enabled: bool, pairing: bool, settings: &Settings, catalog: &Catalog) {
         let pairing = enabled && pairing;
         self.language
@@ -420,9 +420,22 @@ impl Service {
             }
             shared.settings = settings.clone();
         }
+        drop(shared);
+        self.switch(enabled, pairing);
+    }
+
+    /// Called every frame while web access is off. No page can load then, so there is nothing
+    /// to keep current for one.
+    pub fn off(&mut self) {
+        self.switch(false, false);
+    }
+
+    fn switch(&mut self, enabled: bool, pairing: bool) {
         if enabled == self.enabled && pairing == self.pairing {
             return;
         }
+        let shared = self.shared.clone();
+        let mut shared = shared.lock().unwrap();
         self.enabled = enabled;
         shared.enabled = enabled;
         if !enabled {
@@ -2699,6 +2712,11 @@ fn save(
             "switcher_clock",
             &mut next.switcher_clock,
             current.switcher_clock,
+        ),
+        (
+            "back_to_source",
+            &mut next.back_to_source,
+            current.back_to_source,
         ),
     ] {
         if change != Some(key) {

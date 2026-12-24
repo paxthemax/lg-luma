@@ -316,12 +316,13 @@ function harness(confirm = () => true) {
   return { context, calls, elements, documentListeners };
 }
 
-test('General offers only the App Switcher animation and clock and saves them independently', async () => {
+test('General saves the App Switcher options and the Back switch independently', async () => {
   const { context, calls } = harness();
   Object.assign(context, { appsSection() {}, systemSection() {} });
   context.state.inputs = [];
   context.state.settings.switcher_style = 'wings';
   context.state.settings.switcher_clock = false;
+  context.state.settings.back_to_source = true;
   context.state.choices = {
     hour_24: [],
     show_seconds: [],
@@ -337,6 +338,7 @@ test('General offers only the App Switcher animation and clock and saves them in
   Object.assign(context.state.labels, {
     appDrawer: 'App Drawer',
     appSwitcher: 'App Switcher',
+    backToSource: 'Back on Home returns to last source',
     reducedMotion: 'Reduced motion',
     switcherAnimation: 'Animation',
     switcherClock: 'Show time and date',
@@ -348,10 +350,12 @@ test('General offers only the App Switcher animation and clock and saves them in
   );
   const general = context.sections().general();
   assert.equal(general.at(-3).children[0].textContent, 'App Drawer');
-  assert.equal(
-    general.at(-1).children[0].children[0].querySelector('input').attributes['aria-label'],
-    'Reduced motion',
-  );
+  const [back, motion] = general
+    .at(-1)
+    .children[0].children.map((row) => row.querySelector('input'));
+  assert.equal(back.attributes['aria-label'], 'Back on Home returns to last source');
+  assert.equal(back.checked, true);
+  assert.equal(motion.attributes['aria-label'], 'Reduced motion');
   const [heading, list] = general.at(-2).children;
   assert.equal(heading.textContent, 'App Switcher');
   assert.equal(list.children.length, 2);
@@ -376,6 +380,13 @@ test('General offers only the App Switcher animation and clock and saves them in
   assert.equal(calls[1].route, 'api/settings?change=switcher_clock');
   assert.equal(calls[1].settings.switcher_clock, true);
   assert.equal(calls[1].settings.switcher_style, 'cover_flow');
+
+  back.checked = false;
+  back.listeners.change();
+  await context.queue;
+  assert.equal(calls[2].route, 'api/settings?change=back_to_source');
+  assert.equal(calls[2].settings.back_to_source, false);
+  assert.equal(calls[2].settings.switcher_clock, true);
 });
 
 test('configuration choices use native selects and preserve typed values', () => {

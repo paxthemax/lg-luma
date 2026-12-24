@@ -76,13 +76,13 @@ await fs.cp(path.join(out, 'assets'), path.join(stage, 'assets'), {
   recursive: true,
   filter: (source) =>
     path.basename(source) !== '.DS_Store' &&
-    !source.endsWith('.ai') &&
-    !/^font(?:-(?:cjk|kr)-(?:400|500))?\.ttf$/.test(path.basename(source)) &&
+    !/\.(?:ai|ttf|ttf\.zst)$/.test(source) &&
     // Protect direct packaging calls that reuse an older generated asset cache.
     ![
       'app-icons',
       'icons.json',
       'colors.json',
+      'font-metrics.json',
       'wallpaper-runtime',
       'foregrounds',
       'splash',

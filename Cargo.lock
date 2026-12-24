@@ -431,13 +431,13 @@ dependencies = [
  "image",
  "jpeg-encoder",
  "libc",
+ "luma-glyph-pack",
  "luma-tv-helper",
  "luma-vector-geometry",
  "luma-widget-runtime",
  "magic-mapper-core",
  "magic-mapper-runtime",
  "miniz_oxide 0.9.1",
- "owned_ttf_parser",
  "qrcodegen",
  "ring",
  "rustls",
@@ -446,6 +446,14 @@ dependencies = [
  "serde_json",
  "time",
  "ureq",
+]
+
+[[package]]
+name = "luma-glyph-pack"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "ttf-parser",
  "zstd-safe",
 ]
 
@@ -667,15 +675,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "68f19d67e5a2795c94e73e0bb1cc1a7edeb2e28efd39e2e1c9b7a40c1108b11c"
 dependencies = [
  "num-traits",
-]
-
-[[package]]
-name = "owned_ttf_parser"
-version = "0.25.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36820e9051aca1014ddc75770aab4d68bc1e9e632f0f5627c4086bc216fb583b"
-dependencies = [
- "ttf-parser",
 ]
 
 [[package]]

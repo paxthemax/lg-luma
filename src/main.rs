@@ -12,9 +12,9 @@ mod companion;
 mod damage;
 mod diagnostics;
 mod egl_damage;
+mod fast_hash;
 mod feedback;
 mod font;
-mod font_metrics;
 mod gamepad;
 mod glass_backdrop;
 #[cfg(any(test, all(feature = "webos", target_os = "linux", target_arch = "arm")))]
@@ -26,7 +26,9 @@ mod keyboard_devices;
 #[cfg(all(feature = "webos", target_os = "linux", target_arch = "arm"))]
 mod luna;
 mod markets;
+mod memory;
 mod model;
+mod pixels;
 mod platform;
 mod preload;
 mod raster;
@@ -35,6 +37,7 @@ mod renderer;
 #[path = "scroll-preview.rs"]
 mod scroll_preview;
 mod sdl_events;
+mod small_str;
 mod state;
 mod storage;
 mod switcher;
@@ -315,6 +318,24 @@ impl Press {
     }
 }
 
+/// Back pressed on Home with nothing left to close. Leaving waits for the release: holding
+/// Back is the App Switcher's gesture, and TVs without a helper to tell the two apart send
+/// the press right away.
+struct BackPress(Instant);
+
+impl BackPress {
+    /// A press this long is a long one for the button mapper too.
+    const LONG: Duration = Duration::from_secs(1);
+
+    fn down(state: &State, now: Instant) -> Option<Self> {
+        state.back_leaves().then_some(Self(now))
+    }
+
+    fn leaves(&self, state: &State, now: Instant) -> bool {
+        state.back_leaves() && now.duration_since(self.0) < Self::LONG
+    }
+}
+
 const SCRIPT_POINTER: u32 = u32::MAX - 1;
 // SDL-webOS's Back scancode is outside rust-sdl2's standard Scancode enum.
 // Keycode retains the raw value: SDL_SCANCODE_TO_KEYCODE(SDL_SCANCODE_WEBOS_BACK).
@@ -354,6 +375,27 @@ fn launch_app(state: &mut State, webos: bool, id: String, send: impl FnOnce(Requ
                 .language
                 .format("desktopPreview", &[("app", title)]),
         );
+    }
+}
+
+/// The app or input is in front of Luma by now, unless something went wrong.
+fn last_source_opened(state: &mut State, webos: bool, result: Result<Option<String>, String>) {
+    let language = state.preferences.language;
+    match result {
+        Ok(Some(id)) if webos => {
+            eprintln!("Luma Back: returned to {id}");
+            state.notice = None;
+            state.dirty = true;
+        }
+        Ok(Some(id)) => {
+            let title = state.source_title(&id);
+            state.notify(language.format("desktopPreview", &[("app", &title)]));
+        }
+        Ok(None) => state.notify(language.t("noLastSource")),
+        Err(error) => {
+            eprintln!("Luma Back: {error}");
+            state.notify(language.t("appOpenError"));
+        }
     }
 }
 
@@ -459,6 +501,11 @@ impl EffectServices<'_> {
                         self.platform.send(request)
                     });
                 }
+                Effect::LastSource => {
+                    state.launching = true;
+                    self.platform
+                        .send(Request::LastSource(state.last_source.clone()));
+                }
                 Effect::FireWebhook(tile) => self.webhook.send(tile),
                 Effect::UpdateDownload(release) => {
                     self.updates.request(update::Request::Download(release))
@@ -510,6 +557,7 @@ fn script(
         "left" => state.direction(Direction::Left, controls),
         "right" => state.direction(Direction::Right, controls),
         "enter" => state.activate(),
+        "back" if state.back_leaves() => vec![Effect::LastSource],
         "back" => state.back(),
         "menu" => {
             state.options();
@@ -624,6 +672,51 @@ fn web_inputs(state: &State) -> Vec<web_settings::WebInput> {
             auto_icon: view::input_icon(input, preferences.input_name(input)).to_owned(),
         })
         .collect()
+}
+
+/// How often companion pages see new state while something on the TV is moving. The frame that
+/// ends an animation always updates them.
+const WEB_SYNC_INTERVAL: Duration = Duration::from_millis(100);
+
+/// What companion pages show besides the settings themselves.
+fn web_catalog(
+    state: &State,
+    assets: &view::Assets,
+    tv_remote_error: Option<String>,
+) -> web_settings::Catalog {
+    web_settings::Catalog {
+        assets_root: assets.root.clone(),
+        backgrounds: web_backgrounds(state, assets),
+        library: web_library(state),
+        inputs: web_inputs(state),
+        weather_location: state.preferences.weather_location.clone(),
+        tiles: state.preferences.custom_tiles.clone(),
+        system: web_settings::SystemStatus {
+            update_title: state
+                .preferences
+                .language
+                .t(view::update_title(state))
+                .to_owned(),
+            update_detail: view::update_detail(state, assets),
+            update_action: view::update_value(state),
+            update_busy: state.update_busy(),
+            refreshing: state.loading,
+            button_mapper: state
+                .web_buttons
+                .snapshot(state.preferences.language, &state.inventory),
+            shortcut: state.shortcut.clone(),
+            switcher: state.switcher_shortcut.clone(),
+            switcher_notice: state.switcher_notice.unwrap_or_default().into(),
+            quick: state.quick_shortcut.clone(),
+            quick_notice: state.quick_notice.unwrap_or_default().into(),
+            advanced: state.advanced_shortcut.clone(),
+            advanced_notice: state.advanced_notice.unwrap_or_default().into(),
+            tv_input: web_settings::TvInputStatus::of(state.tv_input),
+        },
+        widgets: web_settings::WebWidget::all(&state.preferences),
+        tv_remote: state.tv_remote,
+        tv_remote_error,
+    }
 }
 
 /// One sheet of app tiles for the companion page, drawn only when its tiles changed.
@@ -1035,6 +1128,7 @@ fn configure_gl(attributes: &sdl2::video::gl_attr::GLAttr<'_>, gles: bool) {
 
 fn run() -> Result<(), String> {
     let startup = Instant::now();
+    memory::configure();
     // In place of LG's Home, before parsing, so option errors are kept too.
     #[cfg(all(feature = "webos", unix))]
     if platform::runs_as_lg_home() {
@@ -1340,13 +1434,13 @@ fn run() -> Result<(), String> {
             | renderer::Draw::TintedImage(path, rect, ..) = draw
                 && !path.ends_with(".lvec")
             {
-                paths.push((path.clone(), preload::Kind::Image));
+                paths.push((path.to_string(), preload::Kind::Image));
                 let full_screen = rect.x <= 0.
                     && rect.y <= 0.
                     && rect.x + rect.w >= 1920.
                     && rect.y + rect.h >= 1080.;
                 if has_glass && full_screen {
-                    let sidecar = glass_backdrop::sidecar_path(std::path::Path::new(path));
+                    let sidecar = glass_backdrop::sidecar_path(path.as_ref());
                     paths.push((
                         sidecar.to_string_lossy().into_owned(),
                         preload::Kind::GlassAtlas,
@@ -1443,7 +1537,7 @@ fn run() -> Result<(), String> {
             false
         }
     };
-    let mut renderer = renderer::Renderer::new(&assets.root, gles, text_config.embolden)?;
+    let mut renderer = renderer::Renderer::new(assets.fonts.clone(), gles, text_config.embolden)?;
     startup_stage("renderer");
     let mut partial = redraw_policy.and_then(egl_damage::PartialUpdate::configure);
     let mut damage_tracker = damage::Tracker::default();
@@ -1461,10 +1555,15 @@ fn run() -> Result<(), String> {
     // What the Apps page and the Settings sections first draw: images decoded in the
     // background once Home is ready, then images, logos and text prepared one small piece
     // per idle pass while nothing animates, so their first opening is smooth.
+    // LUMA_IDLE_PREPARE=0 turns idle preparation off, for comparisons.
+    let prepares_idle = webos && std::env::var("LUMA_IDLE_PREPARE").as_deref() != Ok("0");
     let mut drawer_artwork_due = false;
-    let mut drawer_artwork: Option<std::sync::mpsc::Receiver<(String, Option<image::RgbaImage>)>> =
+    let mut background = memory::Background::default();
+    // Set by the scripted `release` action, which measures this without hiding the window.
+    let mut release = false;
+    let mut drawer_artwork: Option<std::sync::mpsc::Receiver<(String, Option<pixels::Pixels>)>> =
         None;
-    let mut drawer_vectors: Vec<String> = Vec::new();
+    let mut drawer_vectors: Vec<small_str::SmallStr> = Vec::new();
     let mut decoded_icons = VecDeque::new();
     let mut idle_text: VecDeque<renderer::Draw> = VecDeque::new();
     // When the app inventory last arrived: a Home relaunch already refreshes it, so the
@@ -1574,7 +1673,9 @@ fn run() -> Result<(), String> {
     let mut pointer_motion = PointerMotion::default();
     pointer_motion.reset();
     let mut press: Option<Press> = None;
+    let mut back_press: Option<BackPress> = None;
     let mut last_minute = None;
+    let mut web_synced = Instant::now();
     let mut frame = 0u64;
     let mut visible = !start_hidden;
     let mut running = true;
@@ -1718,44 +1819,17 @@ fn run() -> Result<(), String> {
         if let Some(devices) = web_access_service.changed_devices() {
             state.update_web_devices(devices);
         }
-        web_access_service.sync(
-            state.preferences.web_access,
-            focused && visible && matches!(state.overlay, Some(Overlay::WebAccessPair)),
-            &web_settings::Settings::of(&state.preferences),
-            &web_settings::Catalog {
-                assets_root: assets.root.clone(),
-                backgrounds: web_backgrounds(&state, &assets),
-                library: web_library(&state),
-                inputs: web_inputs(&state),
-                weather_location: state.preferences.weather_location.clone(),
-                tiles: state.preferences.custom_tiles.clone(),
-                system: web_settings::SystemStatus {
-                    update_title: state
-                        .preferences
-                        .language
-                        .t(view::update_title(&state))
-                        .to_owned(),
-                    update_detail: view::update_detail(&state, &assets),
-                    update_action: view::update_value(&state),
-                    update_busy: state.update_busy(),
-                    refreshing: state.loading,
-                    button_mapper: state
-                        .web_buttons
-                        .snapshot(state.preferences.language, &state.inventory),
-                    shortcut: state.shortcut.clone(),
-                    switcher: state.switcher_shortcut.clone(),
-                    switcher_notice: state.switcher_notice.unwrap_or_default().into(),
-                    quick: state.quick_shortcut.clone(),
-                    quick_notice: state.quick_notice.unwrap_or_default().into(),
-                    advanced: state.advanced_shortcut.clone(),
-                    advanced_notice: state.advanced_notice.unwrap_or_default().into(),
-                    tv_input: web_settings::TvInputStatus::of(state.tv_input),
-                },
-                widgets: web_settings::WebWidget::all(&state.preferences),
-                tv_remote: state.tv_remote,
-                tv_remote_error: tv_remote_service.diagnostic(),
-            },
-        );
+        if !state.preferences.web_access {
+            web_access_service.off();
+        } else if !state.animating() || web_synced.elapsed() >= WEB_SYNC_INTERVAL {
+            web_synced = Instant::now();
+            web_access_service.sync(
+                true,
+                focused && visible && matches!(state.overlay, Some(Overlay::WebAccessPair)),
+                &web_settings::Settings::of(&state.preferences),
+                &web_catalog(&state, &assets, tv_remote_service.diagnostic()),
+            );
+        }
         let mut web_switcher = None;
         while let Some((event, grant)) = web_access_service.next_event() {
             let luma_active = focused && visible;
@@ -2015,7 +2089,7 @@ fn run() -> Result<(), String> {
                                         if !path.ends_with(".lvec")
                                             && !renderer.has_image(path) =>
                                     {
-                                        Some((path.clone(), preload::Kind::Image))
+                                        Some((path.to_string(), preload::Kind::Image))
                                     }
                                     _ => None,
                                 })
@@ -2081,9 +2155,14 @@ fn run() -> Result<(), String> {
                             state.notice = None;
                             state.dirty = true;
                             let pending = state.record_app_launch(&id);
+                            state.last_source = Some(id);
                             running &= services.apply(pending, &mut state);
                         }
                     }
+                }
+                Response::LastSource(result) => {
+                    state.launching = false;
+                    last_source_opened(&mut state, webos, result);
                 }
                 Response::MapperArmed {
                     paired,
@@ -2441,6 +2520,7 @@ fn run() -> Result<(), String> {
                         focused = false;
                         pointer_motion.reset();
                         press = None;
+                        back_press = None;
                         if matches!(
                             state.overlay,
                             Some(Overlay::SystemKeyboard | Overlay::HardwareKeyboard)
@@ -2471,6 +2551,7 @@ fn run() -> Result<(), String> {
                         }
                         focused = false;
                         press = None;
+                        back_press = None;
                     }
                     WindowEvent::Shown | WindowEvent::Restored | WindowEvent::FocusGained => {
                         visible = true;
@@ -2516,6 +2597,9 @@ fn run() -> Result<(), String> {
                     repeat,
                     ..
                 } => {
+                    if !repeat {
+                        back_press = None;
+                    }
                     if !webos
                         && !repeat
                         && (state.buttons.awaiting_preview_button()
@@ -2537,6 +2621,7 @@ fn run() -> Result<(), String> {
                         key if is_back(key, webos) => {
                             if !repeat {
                                 press = None;
+                                back_press = BackPress::down(&state, Instant::now());
                                 pending = state.back();
                                 cue = Some(Cue::Back);
                             }
@@ -2609,6 +2694,7 @@ fn run() -> Result<(), String> {
                         Keycode::Backspace if state.text_input_active() => state.delete(),
                         Keycode::Backspace if !repeat => {
                             press = None;
+                            back_press = BackPress::down(&state, Instant::now());
                             pending = state.back();
                             cue = Some(Cue::Back);
                         }
@@ -2630,6 +2716,16 @@ fn run() -> Result<(), String> {
                         }
                         Keycode::F5 if !repeat => pending.push(Effect::Reload),
                         _ => {}
+                    }
+                }
+                Event::KeyUp {
+                    keycode: Some(key), ..
+                } if key == Keycode::Backspace || is_back(key, webos) => {
+                    if back_press
+                        .take()
+                        .is_some_and(|b| b.leaves(&state, Instant::now()))
+                    {
+                        pending.push(Effect::LastSource);
                     }
                 }
                 Event::KeyUp {
@@ -2834,6 +2930,8 @@ fn run() -> Result<(), String> {
                 if !preview_button(&mut state, &platform, button) {
                     return Err(format!("No pending desktop discovery for {button}"));
                 }
+            } else if action == "release" {
+                release = true;
             } else if action == "prewarm" {
                 prewarm = vec![state::Page::Settings, state::Page::Apps];
             } else {
@@ -3013,9 +3111,7 @@ fn run() -> Result<(), String> {
                 {
                     startup_stage("apps ready frame");
                     preload::finish();
-                    // LUMA_IDLE_PREPARE=0 turns idle preparation off, for comparisons.
-                    drawer_artwork_due =
-                        webos && std::env::var("LUMA_IDLE_PREPARE").as_deref() != Ok("0");
+                    drawer_artwork_due = prepares_idle;
                     first_ready_frame_stats = Some(renderer.stats().clone());
                 }
                 if options.profile_frames.is_some() {
@@ -3074,6 +3170,25 @@ fn run() -> Result<(), String> {
                 eprintln!("Luma lifecycle: {error}");
             }
             end_registration();
+        }
+        if (background.release_due(visible, Instant::now()) || std::mem::take(&mut release))
+            && presented > 0
+        {
+            idle_text.clear();
+            drawer_vectors.clear();
+            drawer_artwork = None;
+            // Partial frames only touch what they redraw: mark everything on screen as in use.
+            let shown = if partial.is_some() {
+                damage_tracker.previous()
+            } else {
+                &scene.draw
+            };
+            let (width, height) = window.drawable_size();
+            renderer.prepare(shown, width, height);
+            renderer.release();
+            memory::trim();
+        } else if background.restore_due(visible) && presented > 0 {
+            drawer_artwork_due |= prepares_idle;
         }
         // Shadow textures seen in recent frames are prepared between them, never inside one.
         let idle = visible && !state.animating();
@@ -3141,7 +3256,7 @@ fn run() -> Result<(), String> {
                     renderer::Draw::Image(path, ..) | renderer::Draw::TintedImage(path, ..)
                         if !path.ends_with(".lvec") && !renderer.has_image(path) =>
                     {
-                        Some(path.clone())
+                        Some(path.to_string())
                     }
                     _ => None,
                 })
@@ -3185,7 +3300,7 @@ fn run() -> Result<(), String> {
                     None => None,
                 };
                 if let Some((path, image)) = image {
-                    renderer.adopt_image(path, image);
+                    renderer.adopt_image(&path, image);
                 } else if let Some(path) = drawer_vectors.pop() {
                     // Logos load on this thread: they become GL buffers.
                     renderer.preload_vector(&path);
@@ -3253,7 +3368,7 @@ fn run() -> Result<(), String> {
             "update_status": state.update_status, "available_update": state.available_update,
             "error": state.error, "scroll": state.scroll, "home_scroll": state.home_scroll, "subpage": state.subpage, "modal": state.overlay.is_some(), "weather": state.weather,
             "inventory": state.inventory.apps,
-            "ui_text": (if partial.is_some() { damage_tracker.previous() } else { &scene.draw }).iter().filter_map(|draw| match draw { renderer::Draw::Text(value, ..) => Some(value), _ => None }).collect::<Vec<_>>() });
+            "ui_text": (if partial.is_some() { damage_tracker.previous() } else { &scene.draw }).iter().filter_map(|draw| match draw { renderer::Draw::Text(value, ..) => Some(value.as_str()), _ => None }).collect::<Vec<_>>() });
         std::fs::write(
             path,
             serde_json::to_vec_pretty(&state).map_err(|e| e.to_string())?,

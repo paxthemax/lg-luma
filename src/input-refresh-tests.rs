@@ -131,7 +131,7 @@ fn av_inputs_reuse_names_icons_settings_and_launch_the_original_app_id() {
     assert_eq!(restored.input_names[&id], "PS2");
     assert_eq!(restored.input_icon(&id), Some("console"));
     state.open(0);
-    state.focus = Target::Input(id.clone());
+    state.focus = Target::Input(id.as_str().into());
     assert!(state.has_control(&state.focus));
     assert_eq!(state.activate(), vec![Effect::Launch(id)]);
 }
@@ -217,14 +217,14 @@ fn live_signal_keeps_card_geometry_names_apps_and_preferences() {
     state.overlay = Some(crate::state::Overlay::Inputs);
     let id = state.inventory.inputs[0].id.clone();
     state.preferences.set_input_name(&id, "Mac");
-    state.focus = Target::Input(id.clone());
+    state.focus = Target::Input(id.as_str().into());
     let previous = controls(&state);
     let preferences = serde_json::to_value(&state.preferences).unwrap();
     let apps = serde_json::to_value(&state.inventory.apps).unwrap();
     let mut inputs = state.inventory.inputs.clone();
     inputs[0].signal = Some(false);
     state.set_inputs(inputs.clone());
-    assert_eq!(state.focus, Target::Input(id));
+    assert_eq!(state.focus, Target::Input(id.into()));
     let next = controls(&state);
     for before in &previous {
         let after = next.iter().find(|c| c.target == before.target).unwrap();
@@ -265,25 +265,25 @@ fn disconnect_reconciles_home_focus_and_preserves_visibility_overrides() {
     let mut state = ready();
     state.overlay = Some(crate::state::Overlay::Inputs);
     let id = state.inventory.inputs[0].id.clone();
-    state.focus = Target::Input(id.clone());
+    state.focus = Target::Input(id.as_str().into());
     let mut inputs = state.inventory.inputs.clone();
     inputs[0].connected = Some(false);
     inputs[0].signal = Some(true);
     state.set_inputs(inputs.clone());
-    assert_ne!(state.focus, Target::Input(id.clone()));
-    assert!(!state.has_control(&Target::Input(id.clone())));
+    assert_ne!(state.focus, Target::Input(id.as_str().into()));
+    assert!(!state.has_control(&Target::Input(id.as_str().into())));
     state
         .preferences
         .input_modes
         .insert(id.clone(), InputMode::On);
-    assert!(state.has_control(&Target::Input(id.clone())));
+    assert!(state.has_control(&Target::Input(id.as_str().into())));
     state
         .preferences
         .input_modes
         .insert(id.clone(), InputMode::Off);
     inputs[0].connected = Some(true);
     state.set_inputs(inputs);
-    assert!(!state.has_control(&Target::Input(id.clone())));
+    assert!(!state.has_control(&Target::Input(id.as_str().into())));
 }
 
 #[test]
@@ -327,7 +327,7 @@ fn polling_only_runs_on_visible_focused_tv_input_screens_outside_interactions() 
     state.moving = Some(state.inventory.apps[0].id.clone());
     assert!(!active(&state));
     state.moving = None;
-    state.pressed = Some(Target::Input(state.inventory.inputs[0].id.clone()));
+    state.pressed = Some(Target::Input(state.inventory.inputs[0].id.as_str().into()));
     assert!(!active(&state));
     state.pressed = None;
     state.open(1);
@@ -414,7 +414,7 @@ fn a_disconnect_snapshot_cannot_move_the_pressed_card_before_release() {
     let mut state = ready();
     state.overlay = Some(crate::state::Overlay::Inputs);
     let id = state.inventory.inputs[0].id.clone();
-    state.pressed = Some(Target::Input(id.clone()));
+    state.pressed = Some(Target::Input(id.as_str().into()));
     let mut inputs = state.inventory.inputs.clone();
     inputs[0].connected = Some(false);
     let mut refresh = Refresh::default();
@@ -424,14 +424,14 @@ fn a_disconnect_snapshot_cannot_move_the_pressed_card_before_release() {
             .take_pending(crate::input_refresh_active(&state, true, true, true))
             .is_none()
     );
-    assert!(state.has_control(&Target::Input(id.clone())));
+    assert!(state.has_control(&Target::Input(id.as_str().into())));
     state.pressed = None;
     state.set_inputs(
         refresh
             .take_pending(crate::input_refresh_active(&state, true, true, true))
             .unwrap(),
     );
-    assert!(!state.has_control(&Target::Input(id.clone())));
+    assert!(!state.has_control(&Target::Input(id.as_str().into())));
 }
 
 #[test]

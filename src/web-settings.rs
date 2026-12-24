@@ -28,6 +28,8 @@ pub struct Settings {
     pub switcher_style: Option<SwitcherStyle>,
     pub switcher_clock: Option<bool>,
     pub ui_sounds: bool,
+    /// Older pages omit this switch, like the two above.
+    pub back_to_source: Option<bool>,
     /// Older paired pages omit this switch. Only explicit edits may change it.
     #[serde(default)]
     pub show_whats_new: Option<bool>,
@@ -76,6 +78,7 @@ impl Settings {
             switcher_style: Some(preferences.switcher_style),
             switcher_clock: Some(preferences.switcher_clock),
             ui_sounds: preferences.ui_sounds,
+            back_to_source: Some(preferences.back_to_source),
             show_whats_new: Some(preferences.show_whats_new),
             update_notifications: Some(preferences.update_notifications),
             show_date: preferences.show_date,
@@ -606,6 +609,7 @@ const LABELS: &[(&str, &str)] = &[
     ("appSorting", "appSorting"),
     ("reducedMotion", "reducedMotion"),
     ("uiSounds", "uiSounds"),
+    ("backToSource", "backToSource"),
     ("greeting", "greeting"),
     ("add", "webWidgetAdd"),
     ("addWidget", "addWidget"),

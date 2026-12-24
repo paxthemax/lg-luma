@@ -620,9 +620,9 @@ fn compact_dock_centers_visible_cards_and_their_pointer_targets() {
                 .iter()
                 .map(|id| {
                     let target = if page == Page::Home {
-                        Target::App(id.clone())
+                        Target::App(id.as_str().into())
                     } else {
-                        Target::DockApp(id.clone())
+                        Target::DockApp(id.as_str().into())
                     };
                     let r = scene.require_control(&target).rect;
                     (target, r)
@@ -892,16 +892,16 @@ fn app_settings_gallery_navigates_three_columns_and_opens_existing_popup() {
     assert_eq!(cards[0].rect.y, cards[2].rect.y);
     assert!(cards[3].rect.y > cards[0].rect.y);
     state.direction(Direction::Right, &rendered.controls);
-    assert_eq!(state.focus, Target::App(ids[1].clone()));
+    assert_eq!(state.focus, Target::App(ids[1].as_str().into()));
     assert!(state.overlay.is_none());
     state.direction(Direction::Down, &rendered.controls);
-    assert_eq!(state.focus, Target::App(ids[4].clone()));
+    assert_eq!(state.focus, Target::App(ids[4].as_str().into()));
     state.activate();
     assert_eq!(state.focus, Target::OpenApp);
     assert!(matches!(state.overlay, Some(Overlay::Options { .. })));
     state.back();
-    assert_eq!(state.focus, Target::App(ids[4].clone()));
-    state.focus = Target::App(ids[3].clone());
+    assert_eq!(state.focus, Target::App(ids[4].as_str().into()));
+    state.focus = Target::App(ids[3].as_str().into());
     state.navigate(Direction::Left);
     assert_eq!(state.focus, Target::Sidebar(APPS_SECTION));
 }
@@ -927,7 +927,7 @@ fn app_gallery_clips_pointer_hits_and_reveals_remote_focus_without_scrolling_sid
         state.hit_test(&scrolled.controls, first.rect.center().0, first.rect.y + 5.),
         Some(first.target.clone())
     );
-    let last = Target::App(state.apps().last().unwrap().id.clone());
+    let last = Target::App(state.apps().last().unwrap().id.as_str().into());
     state.focus(last.clone(), &scrolled.controls);
     let revealed = controls(&state)
         .into_iter()
@@ -991,7 +991,7 @@ fn down_opens_drawer_and_back_resets_to_first_favorite() {
     state.back();
     assert_eq!(state.page, Page::Home);
     assert_eq!(state.drawer_visibility, 0.);
-    assert_eq!(state.focus, Target::App(first));
+    assert_eq!(state.focus, Target::App(first.into()));
     assert_eq!((state.scroll, state.home_scroll), (0., 0.));
 }
 
@@ -1027,7 +1027,7 @@ fn input_pills_respect_visibility_and_launch_without_a_dropdown() {
     let mut state = ready();
     let id = state.inventory.inputs[0].id.clone();
     state.inventory.inputs[0].connected = Some(false);
-    assert!(!state.has_control(&Target::Input(id.clone())));
+    assert!(!state.has_control(&Target::Input(id.as_str().into())));
     state
         .preferences
         .input_modes
@@ -1038,20 +1038,20 @@ fn input_pills_respect_visibility_and_launch_without_a_dropdown() {
         rendered
             .controls
             .iter()
-            .any(|control| control.target == Target::Input(id.clone()))
+            .any(|control| control.target == Target::Input(id.as_str().into()))
     );
     assert!(!rendered.draw.iter().any(
         |draw| matches!(draw, Draw::Shape(rect, radius, _, _) if rect.w == 8. && *radius == 4.)
     ));
     assert!(!rendered.draw.iter().any(|draw| matches!(draw, Draw::Text(label, ..) if label.contains("Connected") || label.contains("Disconnected") || label.contains("No signal"))));
-    state.focus = Target::Input(id.clone());
+    state.focus = Target::Input(id.as_str().into());
     assert_eq!(state.activate(), vec![Effect::Launch(id.clone())]);
     state
         .preferences
         .input_modes
         .insert(id.clone(), InputMode::Off);
     state.reconcile_focus();
-    assert_ne!(state.focus, Target::Input(id));
+    assert_ne!(state.focus, Target::Input(id.into()));
     assert!(state.overlay.is_none());
 }
 
@@ -1074,7 +1074,9 @@ fn input_pills_hug_short_labels_and_center_fitted_text() {
             .input_names
             .insert(id.clone(), title.into());
         let rendered = scene(&state);
-        let pill = rendered.require_control(&Target::Input(id.clone())).rect;
+        let pill = rendered
+            .require_control(&Target::Input(id.as_str().into()))
+            .rect;
         widths.push(pill.w);
         let (label_rect, style) = rendered
             .draw
@@ -1114,7 +1116,7 @@ fn input_connection_dot_only_appears_on_hover_remote_focus_or_press() {
             .preferences
             .input_modes
             .insert(id.clone(), InputMode::On);
-        let target = Target::Input(id);
+        let target = Target::Input(id.into());
         let pill = controls(&state)
             .into_iter()
             .find(|control| control.target == target)
@@ -1183,7 +1185,7 @@ fn remote_navigation_ignores_stale_input_hover() {
         .preferences
         .input_modes
         .insert(id.clone(), InputMode::On);
-    let target = Target::Input(id.clone());
+    let target = Target::Input(id.as_str().into());
     state.pointer_focus(target.clone());
     state.hover = Some(target);
     assert_eq!(state.input_status_progress(&id), 1.);
@@ -1194,10 +1196,10 @@ fn remote_navigation_ignores_stale_input_hover() {
     assert!(!state.input_status_active(&id));
     assert_eq!(state.input_status_progress(&id), 0.);
 
-    state.focus(Target::Input(id.clone()), &controls(&state));
+    state.focus(Target::Input(id.as_str().into()), &controls(&state));
     assert_eq!(state.input_status_progress(&id), 1.);
     state.focus(Target::SettingsMenu, &controls(&state));
-    state.pointer_focus(Target::Input(id.clone()));
+    state.pointer_focus(Target::Input(id.as_str().into()));
     assert_eq!(state.input_status_progress(&id), 1.);
 }
 
@@ -1237,7 +1239,7 @@ fn input_status_slot_animates_width_in_and_out_without_refitting_the_label() {
         let mut state = ready();
         state.preferences.reduced_motion = reduced_motion;
         let id = state.inventory.inputs[0].id.clone();
-        let target = Target::Input(id.clone());
+        let target = Target::Input(id.as_str().into());
         let geometry = |state: &State| {
             let rendered = scene(state);
             let pill = rendered.require_control(&target).rect;
@@ -1308,17 +1310,17 @@ fn reaching_favorites_from_the_drawer_closes_it_and_preserves_the_column() {
                 state.open(1);
                 state.drawer_visibility = 1.;
                 let grid: Vec<_> = state.apps().iter().map(|app| app.id.clone()).collect();
-                state.focus = Target::App(grid[12 + column].clone());
+                state.focus = Target::App(grid[12 + column].as_str().into());
                 state.scroll = 800.;
                 state.navigate(Direction::Up);
                 assert_eq!(state.page, Page::Apps);
-                assert_eq!(state.focus, Target::App(grid[6 + column].clone()));
+                assert_eq!(state.focus, Target::App(grid[6 + column].as_str().into()));
                 state.navigate(Direction::Up);
                 assert_eq!(state.page, Page::Apps);
-                assert_eq!(state.focus, Target::App(grid[column].clone()));
+                assert_eq!(state.focus, Target::App(grid[column].as_str().into()));
                 assert!(state.navigate(Direction::Up).is_empty());
                 assert_eq!(state.page, Page::Home);
-                assert_eq!(state.focus, Target::App(dock.clone()));
+                assert_eq!(state.focus, Target::App(dock.as_str().into()));
                 assert_eq!(state.scroll, 0.);
                 assert!(!state.pointer);
                 assert!(state.overlay.is_none());
@@ -1350,7 +1352,7 @@ fn up_from_pinned_drawer_row_closes_drawer_and_preserves_header_focus() {
                 }
                 state.open(1);
                 state.drawer_visibility = 1.;
-                state.focus = Target::DockApp(state.favorite_apps()[index].id.clone());
+                state.focus = Target::DockApp(state.favorite_apps()[index].id.as_str().into());
                 let expected = if index < 3 {
                     state.first_input_target()
                 } else {
@@ -1377,14 +1379,14 @@ fn all_apps_remain_manageable_when_hidden_and_favoriting_restores_them() {
     state.preferences.hidden.push(id.clone());
     manage_apps(&mut state);
     assert!(state.apps().iter().any(|app| app.id == id));
-    state.focus = Target::App(id.clone());
+    state.focus = Target::App(id.as_str().into());
     state.activate();
     assert!(matches!(state.overlay, Some(Overlay::Options { .. })));
     state.focus = Target::Option(0);
     assert_eq!(state.activate(), vec![Effect::Save]);
     assert!(!state.preferences.hidden.contains(&id));
     assert_eq!(state.section, APPS_SECTION);
-    assert_eq!(state.focus, Target::App(id));
+    assert_eq!(state.focus, Target::App(id.into()));
 }
 
 #[test]
@@ -1392,7 +1394,10 @@ fn empty_favorites_and_empty_inventory_still_offer_drawer_and_settings() {
     let mut state = ready();
     state.preferences.favorites = Some(vec![]);
     state.open(0);
-    assert_eq!(state.focus, Target::App(state.dock_apps()[0].id.clone()));
+    assert_eq!(
+        state.focus,
+        Target::App(state.dock_apps()[0].id.as_str().into())
+    );
     state.navigate(Direction::Down);
     assert_eq!(state.page, Page::Apps);
     assert!(matches!(state.focus, Target::App(_)));
@@ -1521,7 +1526,7 @@ fn settings_move_action_reorders_only_saved_favorites() {
     state.back();
     assert!(state.moving.is_none());
     let filler = state.dock_apps()[2].id.clone();
-    state.focus = Target::App(filler.clone());
+    state.focus = Target::App(filler.as_str().into());
     state.hold();
     assert!(matches!(state.overlay, Some(Overlay::Options { .. })));
     assert!(!state.has_control(&Target::MoveApp));
@@ -1531,7 +1536,7 @@ fn settings_move_action_reorders_only_saved_favorites() {
     );
     state.back();
     manage_apps(&mut state);
-    state.focus = Target::App(filler);
+    state.focus = Target::App(filler.into());
     state.options();
     assert!(!state.has_control(&Target::MoveApp));
     state.focus = Target::MoveApp;
@@ -1679,7 +1684,7 @@ fn connecting_the_first_input_gives_an_empty_dropdown_a_valid_remote_target() {
     inputs[0].connected = Some(true);
     let id = inputs[0].id.clone();
     state.set_inputs(inputs);
-    assert_eq!(state.focus, Target::Input(id.clone()));
+    assert_eq!(state.focus, Target::Input(id.as_str().into()));
     assert_eq!(state.activate(), vec![Effect::Launch(id)]);
     assert_eq!(state.focus, Target::InputsMenu);
     assert!(state.overlay.is_none());

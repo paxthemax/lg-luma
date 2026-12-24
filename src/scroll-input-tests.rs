@@ -36,7 +36,8 @@ fn fractional_wheel_input_scrolls_settings_without_changing_values_or_snapping_b
     let assets = view::Assets {
         root: PathBuf::new(),
         version: "test".into(),
-        metrics: BTreeMap::new(),
+        fonts: Default::default(),
+        paths: Default::default(),
         artwork: crate::app_artwork::Service::new(false),
     };
     crate::compose(&mut state, &assets, time::OffsetDateTime::UNIX_EPOCH);

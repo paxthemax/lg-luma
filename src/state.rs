@@ -4,6 +4,7 @@ use crate::model::{
     HomeWidget, INPUT_NAME_LIMIT, InputMode, Inventory, Preferences, WidgetPosition,
     clean_input_name,
 };
+use crate::small_str::SmallStr;
 use crate::switcher::Destination;
 use crate::text_rendering::TextRendering;
 use crate::weather::{self, Unit};
@@ -51,6 +52,8 @@ pub const QUICK_ROW: usize = 22;
 pub const ADVANCED_ROW: usize = 23;
 /// General › App Switcher, separate from the Remote button binding.
 pub const APP_SWITCHER_SETTING: usize = 24;
+/// General › Back on Home returns to the last source.
+pub const BACK_TO_SOURCE_SETTING: usize = 25;
 /// System row registering Luma as a TV input (luma-helper tv-input).
 pub const TV_INPUT_ROW: usize = 18;
 /// App drawer row: the grid turns opaque before the motion ends (smooth_drawer_fade).
@@ -129,9 +132,9 @@ pub enum Target {
     WhatsNewPrevious,
     WhatsNewExit,
     WhatsNewFinish,
-    App(String),
-    DockApp(String),
-    Input(String),
+    App(SmallStr),
+    DockApp(SmallStr),
+    Input(SmallStr),
     Sidebar(usize),
     Setting(usize),
     SwitcherStyle,
@@ -401,6 +404,8 @@ pub enum Effect {
     /// Refresh apps: read the inventory and every app icon again.
     Reload,
     Launch(String),
+    /// Open the app or input the TV showed before Luma.
+    LastSource,
     Uninstall(String),
     DeleteWallpaper(String),
     /// Uploads from before the subtle gradient get their variant in the background.
@@ -449,6 +454,8 @@ pub struct State {
     /// System action consumed by the SDL loop, with disk work delegated to artwork's worker.
     pub reset_icon_cache: bool,
     pub launching: bool,
+    /// The app or input Luma opened last, for when the TV cannot tell what it showed.
+    pub last_source: Option<String>,
     pub uninstalling: Option<String>,
     pub notice: Option<(String, Instant)>,
     pub error: Option<String>,
@@ -533,6 +540,7 @@ impl State {
             reload_artwork: false,
             reset_icon_cache: false,
             launching: false,
+            last_source: None,
             uninstalling: None,
             notice: None,
             error: None,
@@ -773,10 +781,10 @@ impl State {
     }
 
     pub fn input_status_active(&self, id: &str) -> bool {
-        let target = Target::Input(id.into());
-        (!self.pointer && self.focus == target)
-            || (self.pointer && self.hover.as_ref() == Some(&target))
-            || self.pressed.as_ref() == Some(&target)
+        let on = |target: &Target| matches!(target, Target::Input(input) if input == id);
+        (!self.pointer && on(&self.focus))
+            || (self.pointer && self.hover.as_ref().is_some_and(on))
+            || self.pressed.as_ref().is_some_and(on)
     }
 
     pub fn input_status_progress(&self, id: &str) -> f32 {
@@ -950,7 +958,7 @@ impl State {
     }
 
     fn app_list(&self, drawer: bool) -> Vec<&App> {
-        let ids = self.preferences.favorites(&self.inventory.apps);
+        let ids = self.preferences.favorite_ids(&self.inventory.apps);
         let dock = if drawer { self.dock_apps() } else { vec![] };
         let mut apps: Vec<_> = self
             .inventory
@@ -964,7 +972,7 @@ impl State {
         apps.sort_by_cached_key(|app| {
             let rank = ids
                 .iter()
-                .position(|id| id == &app.id)
+                .position(|id| *id == app.id)
                 .unwrap_or(usize::MAX);
             (rank, self.preferences.app_sort_key(app))
         });
@@ -973,10 +981,10 @@ impl State {
 
     pub fn favorite_apps(&self) -> Vec<&App> {
         self.preferences
-            .favorites(&self.inventory.apps)
-            .iter()
-            .filter(|id| !self.preferences.hidden.contains(id))
-            .filter_map(|id| self.inventory.apps.iter().find(|app| &app.id == id))
+            .favorite_ids(&self.inventory.apps)
+            .into_iter()
+            .filter(|id| !self.preferences.hidden.iter().any(|hidden| hidden == id))
+            .filter_map(|id| self.inventory.apps.iter().find(|app| app.id == id))
             .collect()
     }
 
@@ -1364,7 +1372,7 @@ impl State {
                 .iter()
                 .find(|input| self.preferences.input_visible(input))
         {
-            self.focus = Target::Input(input.id.clone());
+            self.focus = Target::Input(input.id.as_str().into());
         }
     }
 
@@ -1373,7 +1381,7 @@ impl State {
             Page::Home => self
                 .apps()
                 .get(((self.home_scroll - 0.01).max(0.) / HOME_TILE_PITCH).ceil() as usize)
-                .map(|app| Target::App(app.id.clone()))
+                .map(|app| Target::App(app.id.as_str().into()))
                 .or_else(|| {
                     self.preferences
                         .shortcut_widgets
@@ -1399,11 +1407,11 @@ impl State {
             Page::Apps => self
                 .apps()
                 .first()
-                .map(|app| Target::App(app.id.clone()))
+                .map(|app| Target::App(app.id.as_str().into()))
                 .or_else(|| {
                     self.dock_apps()
                         .first()
-                        .map(|app| Target::DockApp(app.id.clone()))
+                        .map(|app| Target::DockApp(app.id.as_str().into()))
                 })
                 .unwrap_or(Target::SettingsMenu),
             Page::Settings => Target::Sidebar(0),
@@ -1416,7 +1424,7 @@ impl State {
             .iter()
             .find(|input| self.preferences.input_visible(input))
             .map_or(Target::SettingsMenu, |input| {
-                Target::Input(input.id.clone())
+                Target::Input(input.id.as_str().into())
             })
     }
 
@@ -1946,7 +1954,7 @@ impl State {
                 .apps()
                 .first()
                 .map_or(Target::Sidebar(APPS_SECTION), |app| {
-                    Target::App(app.id.clone())
+                    Target::App(app.id.as_str().into())
                 }),
             SYSTEM_SECTION => self.update_target(),
             REMOTE_SECTION if self.remote_shortcuts_focusable() => {
@@ -2399,7 +2407,7 @@ impl State {
                     .inputs
                     .iter()
                     .filter(|input| self.preferences.input_visible(input))
-                    .map(|input| Target::Input(input.id.clone()))
+                    .map(|input| Target::Input(input.id.as_str().into()))
                     .collect()
             } else {
                 self.control_center_targets()
@@ -2497,12 +2505,18 @@ impl State {
                         Direction::Down => self
                             .apps()
                             .get(index.min(self.apps().len().saturating_sub(1)))
-                            .map_or_else(|| self.focus.clone(), |app| Target::App(app.id.clone())),
-                        Direction::Left => {
-                            Target::DockApp(apps[(index + apps.len() - 1) % apps.len()].id.clone())
-                        }
+                            .map_or_else(
+                                || self.focus.clone(),
+                                |app| Target::App(app.id.as_str().into()),
+                            ),
+                        Direction::Left => Target::DockApp(
+                            apps[(index + apps.len() - 1) % apps.len()]
+                                .id
+                                .as_str()
+                                .into(),
+                        ),
                         Direction::Right => {
-                            Target::DockApp(apps[(index + 1) % apps.len()].id.clone())
+                            Target::DockApp(apps[(index + 1) % apps.len()].id.as_str().into())
                         }
                     };
                     if matches!(direction, Direction::Up) {
@@ -2521,7 +2535,7 @@ impl State {
                     .inputs
                     .iter()
                     .filter(|input| self.preferences.input_visible(input))
-                    .map(|input| Target::Input(input.id.clone()))
+                    .map(|input| Target::Input(input.id.as_str().into()))
                     .collect();
                 targets.push(Target::SettingsMenu);
                 let index = targets
@@ -2572,14 +2586,14 @@ impl State {
                 if let Some(index) = apps.iter().position(|app| &app.id == id) {
                     let target = match direction {
                         Direction::Left if index % 3 == 0 => Target::Sidebar(APPS_SECTION),
-                        Direction::Left => Target::App(apps[index - 1].id.clone()),
+                        Direction::Left => Target::App(apps[index - 1].id.as_str().into()),
                         Direction::Up if index < 3 => Target::SettingsMenu,
-                        Direction::Up => Target::App(apps[index - 3].id.clone()),
+                        Direction::Up => Target::App(apps[index - 3].id.as_str().into()),
                         Direction::Down if (index / 3 + 1) * 3 < apps.len() => {
-                            Target::App(apps[(index + 3).min(apps.len() - 1)].id.clone())
+                            Target::App(apps[(index + 3).min(apps.len() - 1)].id.as_str().into())
                         }
                         Direction::Right => {
-                            Target::App(apps[(index + 1).min(apps.len() - 1)].id.clone())
+                            Target::App(apps[(index + 1).min(apps.len() - 1)].id.as_str().into())
                         }
                         _ => return vec![],
                     };
@@ -2617,7 +2631,7 @@ impl State {
                                 (index + 1) % apps.len()
                             };
                             let id = apps[next].id.clone();
-                            self.focus(Target::App(id), controls);
+                            self.focus(Target::App(id.into()), controls);
                         }
                         Direction::Up => self.focus(
                             if index < 3 {
@@ -3067,11 +3081,14 @@ impl State {
                     // scrolls it into view, without letting the fixed nav steal Up.
                     let next = match direction {
                         Direction::Left => Some(Target::App(
-                            apps[(index + apps.len() - 1) % apps.len()].id.clone(),
+                            apps[(index + apps.len() - 1) % apps.len()]
+                                .id
+                                .as_str()
+                                .into(),
                         )),
-                        Direction::Right => {
-                            Some(Target::App(apps[(index + 1) % apps.len()].id.clone()))
-                        }
+                        Direction::Right => Some(Target::App(
+                            apps[(index + 1) % apps.len()].id.as_str().into(),
+                        )),
                         Direction::Up if index < APPS_COLUMNS => {
                             let target = self
                                 .dock_apps()
@@ -3082,19 +3099,24 @@ impl State {
                                     } else {
                                         Target::SettingsMenu
                                     },
-                                    |app| Target::App(app.id.clone()),
+                                    |app| Target::App(app.id.as_str().into()),
                                 );
                             // Reaching the favorites row returns to Home immediately,
                             // preserving the selected column instead of requiring another Up.
                             self.open(0);
                             Some(target)
                         }
-                        Direction::Up => Some(Target::App(apps[index - APPS_COLUMNS].id.clone())),
+                        Direction::Up => {
+                            Some(Target::App(apps[index - APPS_COLUMNS].id.as_str().into()))
+                        }
                         Direction::Down
                             if (index / APPS_COLUMNS + 1) * APPS_COLUMNS < apps.len() =>
                         {
                             Some(Target::App(
-                                apps[(index + APPS_COLUMNS).min(apps.len() - 1)].id.clone(),
+                                apps[(index + APPS_COLUMNS).min(apps.len() - 1)]
+                                    .id
+                                    .as_str()
+                                    .into(),
                             ))
                         }
                         _ => None,
@@ -3372,7 +3394,7 @@ impl State {
             self.dirty = true;
         } else if let Target::App(id) | Target::DockApp(id) = &self.focus {
             self.overlay = Some(Overlay::Options {
-                id: id.clone(),
+                id: id.to_string(),
                 restore: self.focus.clone(),
             });
             self.focus = Target::OpenApp;
@@ -3611,13 +3633,13 @@ impl State {
         {
             self.overlay = None;
             self.panel_started = None;
-            self.focus = Target::App(id.clone());
+            self.focus = Target::App(id.as_str().into());
         }
-        if self.focus == Target::App(id) {
+        if self.focus == Target::App(id.into()) {
             self.focus = self
                 .apps()
                 .get(index.min(self.apps().len().saturating_sub(1)))
-                .map(|app| Target::App(app.id.clone()))
+                .map(|app| Target::App(app.id.as_str().into()))
                 .unwrap_or_else(|| self.first_content());
         }
         self.reconcile_focus();
@@ -4282,6 +4304,9 @@ impl State {
             preferences.switcher_clock = enabled;
         }
         preferences.ui_sounds = settings.ui_sounds;
+        if let Some(enabled) = settings.back_to_source {
+            preferences.back_to_source = enabled;
+        }
         if let Some(enabled) = settings.update_notifications {
             preferences.update_notifications = enabled;
         }
@@ -4551,7 +4576,9 @@ impl State {
                     .inputs
                     .iter()
                     .find(|input| self.preferences.input_visible(input))
-                    .map_or(Target::InputsMenu, |input| Target::Input(input.id.clone()));
+                    .map_or(Target::InputsMenu, |input| {
+                        Target::Input(input.id.as_str().into())
+                    });
             }
             Target::SettingsMenu => {
                 self.overlay = Some(Overlay::Settings);
@@ -4647,7 +4674,7 @@ impl State {
                 if matches!(self.overlay, Some(Overlay::Inputs)) {
                     self.back();
                 }
-                return vec![Effect::Launch(id)];
+                return vec![Effect::Launch(id.to_string())];
             }
             Target::OpenApp if !self.launching => {
                 if let Some(Overlay::Options { id, .. }) = &self.overlay
@@ -5193,6 +5220,9 @@ impl State {
                     }
                     2 => self.preferences.reduced_motion = !self.preferences.reduced_motion,
                     11 => self.preferences.ui_sounds = !self.preferences.ui_sounds,
+                    BACK_TO_SOURCE_SETTING => {
+                        self.preferences.back_to_source = !self.preferences.back_to_source
+                    }
                     4 => {
                         self.subpage = Some(Subpage::Language);
                         self.focus = Target::Choice(self.preferences.language.index());
@@ -5498,7 +5528,7 @@ impl State {
                 {
                     let id = id.clone();
                     self.open(0);
-                    self.focus = Target::App(id.clone());
+                    self.focus = Target::App(id.as_str().into());
                     if let Some(index) = self.dock_apps().iter().position(|app| app.id == id) {
                         self.scroll_favorites(index as f32 * HOME_TILE_PITCH);
                     }
@@ -5583,7 +5613,7 @@ impl State {
                     if !apps.iter().any(|app| &app.id == id) {
                         self.focus = apps
                             .get(old_index.min(apps.len().saturating_sub(1)))
-                            .map(|app| Target::App(app.id.clone()))
+                            .map(|app| Target::App(app.id.as_str().into()))
                             .unwrap_or_else(|| self.first_content());
                     }
                 }
@@ -5636,6 +5666,25 @@ impl State {
             _ => {}
         }
         vec![]
+    }
+
+    /// What Home calls an app or input.
+    pub fn source_title(&self, id: &str) -> String {
+        let app = self.inventory.apps.iter().find(|app| app.id == id);
+        let input = self.inventory.inputs.iter().find(|input| input.id == id);
+        app.map(|app| app.title.as_str())
+            .or_else(|| input.map(|i| self.preferences.input_name(i).unwrap_or(&i.title)))
+            .unwrap_or(id)
+            .to_owned()
+    }
+
+    /// Whether Back has nothing left to close or cancel and leaves Home for the last source.
+    pub fn back_leaves(&self) -> bool {
+        self.preferences.back_to_source
+            && self.page == Page::Home
+            && self.overlay.is_none()
+            && self.moving.is_none()
+            && !self.launching
     }
 
     pub fn back(&mut self) -> Vec<Effect> {

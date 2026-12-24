@@ -1,7 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { constants, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 import sharp from 'sharp';
 import { generateVectorAssets } from './vector-assets.mjs';
 
@@ -29,6 +28,9 @@ for (const legacy of [
   'thumbnails',
 ]) {
   await fs.rm(path.join(out, legacy), { recursive: true, force: true });
+}
+for (const name of await fs.readdir(out)) {
+  if (/^font[-.]/.test(name)) await fs.rm(path.join(out, name));
 }
 for (const directory of ['wallpapers', 'thumbnails', 'logos', 'ui-icons', 'surfaces']) {
   await fs.mkdir(path.join(out, directory), { recursive: true });
@@ -68,23 +70,34 @@ if (weights.error || weights.status !== 0) {
     cause: weights.error ?? new Error(weights.stderr),
   });
 }
-// Keep the two exact, independently loadable weights. Only inflate a fallback on first use.
+// The TV maps packed glyphs and inflates only the characters it draws (see glyph-pack).
 await fs.rm(path.join(out, 'font.ttf'));
-for (const family of ['cjk', 'kr']) {
-  for (const weight of [400, 500]) {
-    const file = path.join(out, `font-${family}-${weight}.ttf`);
-    const original = await fs.readFile(file);
-    const packed = zstdCompressSync(original, {
-      params: {
-        [constants.ZSTD_c_compressionLevel]: 19,
-        [constants.ZSTD_c_checksumFlag]: 1,
-      },
-    });
-    if (!zstdDecompressSync(packed).equals(original)) throw new Error(`Invalid font: ${file}`);
-    await fs.writeFile(`${file}.zst`, packed);
-    await fs.rm(file);
-  }
-}
+const faces = (await fs.readdir(out))
+  .filter((name) => /^font-.*\.ttf$/.test(name))
+  .map((name) => path.join(out, name));
+const packed = spawnSync(
+  'cargo',
+  [
+    'run',
+    '--locked',
+    '--release',
+    '--manifest-path',
+    path.join(root, 'glyph-pack/Cargo.toml'),
+    '--features',
+    'writer',
+    '--',
+    ...faces,
+  ],
+  {
+    cwd: root,
+    env: { ...process.env, CARGO_TARGET_DIR: path.join(root, '.build/vector-assets-target') },
+    stdio: 'inherit',
+    timeout: 300000,
+  },
+);
+if (packed.error) throw packed.error;
+if (packed.status !== 0) throw new Error('Packing the fonts failed.');
+for (const face of faces) await fs.rm(face);
 await fs.copyFile(path.join(source, 'fonts/ofl.txt'), path.join(out, 'font-license.txt'));
 await fs.copyFile(path.join(source, 'fonts/noto-ofl.txt'), path.join(out, 'font-cjk-license.txt'));
 await fs.copyFile(
@@ -192,6 +205,8 @@ const surfaces = {
   'nrk-tv': ['#073b84', '#04214b'],
   'tv2-play': ['#1d1530', '#0b0812'],
 };
+// Smooth gradients, so a quarter of the drawn size loses nothing: the GPU's linear filter
+// restores them, and each card takes 42 KB of texture memory instead of 667 KB.
 for (const [brand, [top, bottom]] of Object.entries(surfaces)) {
   const fill =
     brand === 'disney-plus'
@@ -199,7 +214,7 @@ for (const [brand, [top, bottom]] of Object.entries(surfaces)) {
       : `<linearGradient id="base" x2="1" y2="1"><stop stop-color="${top}"/><stop offset="1" stop-color="${bottom}"/></linearGradient>`;
   await sharp(
     Buffer.from(
-      `<svg xmlns="http://www.w3.org/2000/svg" width="540" height="309"><defs>${fill}<linearGradient id="sheen" x2="1" y2="1"><stop stop-color="white" stop-opacity=".04"/><stop offset=".48" stop-color="white" stop-opacity="0"/></linearGradient></defs><path fill="url(#base)" d="M0 0h540v309H0z"/><path fill="url(#sheen)" d="M0 0h540v309H0z"/></svg>`,
+      `<svg xmlns="http://www.w3.org/2000/svg" width="135" height="77" viewBox="0 0 540 309" preserveAspectRatio="none"><defs>${fill}<linearGradient id="sheen" x2="1" y2="1"><stop stop-color="white" stop-opacity=".04"/><stop offset=".48" stop-color="white" stop-opacity="0"/></linearGradient></defs><path fill="url(#base)" d="M0 0h540v309H0z"/><path fill="url(#sheen)" d="M0 0h540v309H0z"/></svg>`,
     ),
   )
     .png()

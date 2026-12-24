@@ -462,6 +462,14 @@ try {
     (v, i, pixels) => i % 4 === 0 && v === 96 && pixels[i + 1] === 230 && pixels[i + 2] === 160,
   );
   assert.ok(green.length >= 150, 'Connected input dots should remain easy to see');
+  const wentBack = await scenario('back-to-source', 'settings,back,back,wait');
+  assert.equal(wentBack.page, 'Home');
+  assert.ok(wentBack.ui_text.includes('Desktop preview · Netflix will open on your TV'));
+  const turnBackOff = 'settings,right,down,down,down,down,down,enter';
+  const stayedHome = await scenario('back-stays-home', `${turnBackOff},home,back,wait`);
+  assert.equal(stayedHome.preferences.back_to_source, false);
+  assert.ok(!stayedHome.ui_text.some((text) => text.startsWith('Desktop preview')));
+  await fs.writeFile(preferences, originalPreferences);
   const appOptions = await scenario('app-options', `${manageApps},enter`);
   assert.deepEqual(appOptions.focus, 'OpenApp');
   assert.ok(appOptions.ui_text.includes('Delete app'));

@@ -349,7 +349,15 @@ fn general_settings_follow_the_visible_order_for_remote_navigation() {
     let mut state = ready();
     state.open(2);
     state.navigate(Direction::Right);
-    for index in [1, 4, 11, 13, crate::state::APP_SWITCHER_SETTING, 2] {
+    for index in [
+        1,
+        4,
+        11,
+        13,
+        crate::state::APP_SWITCHER_SETTING,
+        crate::state::BACK_TO_SOURCE_SETTING,
+        2,
+    ] {
         assert_eq!(state.focus, Target::Setting(index));
         state.navigate(Direction::Down);
     }
@@ -689,7 +697,8 @@ fn scene(state: &State) -> view::Scene {
     let assets = view::Assets {
         root: PathBuf::new(),
         version: "test".into(),
-        metrics: BTreeMap::new(),
+        fonts: Default::default(),
+        paths: Default::default(),
         artwork: crate::app_artwork::Service::new(false),
     };
     view::scene(state, &assets, time::OffsetDateTime::UNIX_EPOCH)
@@ -756,10 +765,10 @@ fn hebrew_left_reveals_the_next_offscreen_favorite() {
         .map(|app| app.id.clone())
         .collect();
     state.preferences.favorites = Some(favorites.clone());
-    state.focus = Target::App(favorites[5].clone());
+    state.focus = Target::App(favorites[5].as_str().into());
     state.navigate(Direction::Left);
     state.reveal_focus(&controls(&state));
-    assert_eq!(state.focus, Target::App(favorites[6].clone()));
+    assert_eq!(state.focus, Target::App(favorites[6].as_str().into()));
     let rect = scene(&state).require_control(&state.focus).rect;
     assert!((rect.x - crate::state::HOME_STRIP_LEFT).abs() < 0.1);
 }
@@ -783,7 +792,7 @@ fn favorites_stay_inside_their_card_for_drawing_hits_and_wheel() {
     assert_eq!(state.home_scroll, 0.);
     assert_eq!(
         state.hit_test(&controls(&state), 1800., 880.),
-        Some(Target::App(favorites[5].clone()))
+        Some(Target::App(favorites[5].as_str().into()))
     );
     assert!(state.wheel_scroll(&controls(&state), Some((1800., 880.)), 0., -1.));
     assert!((state.home_scroll - crate::state::HOME_TILE_PITCH).abs() < 0.01);
@@ -915,7 +924,7 @@ fn holding_home_favorite_opens_options_to_remove_or_move_it() {
     // The Apps drawer favorite bar also opens Options with Remove and Move.
     state.open(1);
     let fav = state.favorite_apps()[0].id.clone();
-    state.focus = Target::DockApp(fav.clone());
+    state.focus = Target::DockApp(fav.as_str().into());
     state.hold();
     assert!(matches!(
         &state.overlay,
@@ -1024,7 +1033,8 @@ fn asset_loading_and_unknown_app_cards_do_not_require_collected_artwork() {
     let root = std::env::temp_dir().join(format!("luma-assets-no-dumps-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("version.txt"), "test").unwrap();
-    std::fs::write(root.join("font-metrics.json"), "{}").unwrap();
+    let font = luma_glyph_pack::blank(&[(' ', 300)].into());
+    std::fs::write(root.join("font-400.glyphs"), font).unwrap();
     for webos in [false, true] {
         let assets = view::Assets::load(root.clone(), webos).unwrap();
         let mut state = State::new(Preferences::default());
@@ -1098,7 +1108,7 @@ fn hebrew_app_settings_accept_clicks_and_scrolling_in_the_leftmost_column() {
     state.open(2);
     state.pointer_focus(Target::Sidebar(crate::state::APPS_SECTION));
     let rows = controls(&state);
-    let target = Target::App(state.apps()[2].id.clone());
+    let target = Target::App(state.apps()[2].id.as_str().into());
     let x = SETTINGS_MARGIN + 32.;
     assert_eq!(state.hit_test(&rows, x, 266.), Some(target));
     state.wheel_scroll(&rows, Some((1920. - x, 266.)), 0., -1.);
@@ -1153,7 +1163,7 @@ fn gallery_and_grid_navigation_scroll_to_keep_focus_visible() {
     assert_eq!(state.focus, Target::Sidebar(1));
     state.open(1);
     let last = state.apps().last().unwrap().id.clone();
-    state.focus(Target::App(last), &controls(&state));
+    state.focus(Target::App(last.into()), &controls(&state));
     assert!(
         state.scroll > 0.,
         "library focus includes its wrapped caption"
@@ -1238,13 +1248,13 @@ fn settings_header_moves_between_controls_without_switching_pages() {
         .unwrap()
         .id
         .clone();
-    state.focus = Target::Input(last.clone());
+    state.focus = Target::Input(last.as_str().into());
     state.navigate(Direction::Right);
     assert_eq!(state.page, Page::Settings);
     assert_eq!(state.focus, Target::SettingsMenu);
     state.navigate(Direction::Left);
     assert_eq!(state.page, Page::Settings);
-    assert_eq!(state.focus, Target::Input(last));
+    assert_eq!(state.focus, Target::Input(last.into()));
 }
 
 #[test]
@@ -2240,12 +2250,12 @@ fn long_app_titles_do_not_reserve_caption_space() {
     let targets = controls(&state);
     let title = targets
         .iter()
-        .find(|c| c.target == Target::App(id.clone()))
+        .find(|c| c.target == Target::App(id.as_str().into()))
         .unwrap();
     let next_id = state.apps()[6].id.clone();
     let next = targets
         .iter()
-        .find(|c| c.target == Target::App(next_id.clone()))
+        .find(|c| c.target == Target::App(next_id.as_str().into()))
         .unwrap();
     assert_eq!(title.rect.h, 154.4);
     assert!(next.rect.y > title.rect.y + title.rect.h);

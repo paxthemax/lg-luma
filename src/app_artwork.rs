@@ -161,9 +161,38 @@ impl Source {
     }
 }
 
+/// Decoded pixels until the renderer collects them. After that only the GPU holds the icon,
+/// for as long as the artwork itself is kept.
+pub struct IconPixels {
+    pub width: u32,
+    pub height: u32,
+    image: Mutex<Option<RgbaImage>>,
+}
+
+impl IconPixels {
+    pub fn take(&self) -> Option<RgbaImage> {
+        self.image.lock().unwrap().take()
+    }
+
+    /// What the icon occupies, wherever it is.
+    pub fn bytes(&self) -> usize {
+        self.width as usize * self.height as usize * 4
+    }
+}
+
+impl From<RgbaImage> for IconPixels {
+    fn from(image: RgbaImage) -> Self {
+        Self {
+            width: image.width(),
+            height: image.height(),
+            image: Mutex::new(Some(image)),
+        }
+    }
+}
+
 pub struct Artwork {
     pub key: String,
-    pub pixels: RgbaImage,
+    pub pixels: IconPixels,
     /// The card behind the icon: top and bottom of a vertical gradient (equal when flat).
     pub backdrop: [[u8; 3]; 2],
 }
@@ -231,7 +260,7 @@ fn decode(bytes: &[u8]) -> Option<Artwork> {
     let backdrop = backdrop(&pixels);
     Some(Artwork {
         key: String::new(),
-        pixels,
+        pixels: pixels.into(),
         backdrop,
     })
 }
@@ -251,10 +280,9 @@ fn thumbnail(mut image: RgbaImage) -> RgbaImage {
         .into_rgba8();
     for pixel in pixels.pixels_mut() {
         let alpha = pixel[3] as u32;
-        if alpha > 0 {
-            for channel in 0..3 {
-                pixel[channel] = ((pixel[channel] as u32 * 255 + alpha / 2) / alpha).min(255) as u8;
-            }
+        for channel in 0..3 {
+            let straight = (pixel[channel] as u32 * 255 + alpha / 2).checked_div(alpha);
+            pixel[channel] = straight.map_or(pixel[channel], |value| value.min(255) as u8);
         }
     }
     bleed(&mut pixels, 6);
@@ -285,11 +313,9 @@ fn bleed(pixels: &mut RgbaImage, passes: usize) {
                         }
                     }
                 }
-                if count > 0 {
+                if let [Some(r), Some(g), Some(b)] = sum.map(|sum| sum.checked_div(count)) {
                     let pixel = pixels.get_pixel_mut(x, y);
-                    for channel in 0..3 {
-                        pixel[channel] = (sum[channel] / count) as u8;
-                    }
+                    pixel.0[..3].copy_from_slice(&[r as u8, g as u8, b as u8]);
                     coloured[(y * width + x) as usize] = true;
                 }
             }
@@ -790,7 +816,7 @@ impl Service {
             .entries
             .values()
             .filter_map(|e| e.image.as_ref()?.as_ref())
-            .map(|i| i.pixels.as_raw().len())
+            .map(|i| i.pixels.bytes())
             .sum();
         let mut old: Vec<_> = cache
             .entries
@@ -806,7 +832,7 @@ impl Service {
             if let Some(entry) = cache.entries.remove(&source)
                 && let Some(Some(image)) = entry.image
             {
-                bytes -= image.pixels.as_raw().len();
+                bytes -= image.pixels.bytes();
             }
         }
         drop(cache);

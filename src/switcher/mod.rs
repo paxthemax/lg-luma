@@ -114,7 +114,8 @@ fn test_assets() -> view::Assets {
     view::Assets {
         root: Default::default(),
         version: "test".into(),
-        metrics: Default::default(),
+        fonts: Default::default(),
+        paths: Default::default(),
         artwork: crate::app_artwork::Service::new(false),
     }
 }
@@ -241,9 +242,9 @@ pub fn cold(
     if attr.alpha_size() == 0 {
         return Err("No alpha channel".into());
     }
-    let mut renderer = Renderer::new(root, gles, 0.)?;
-    renderer.transparent = true;
     let assets = view::Assets::load(root.into(), TV)?;
+    let mut renderer = Renderer::new(assets.fonts.clone(), gles, 0.)?;
+    renderer.transparent = true;
     run(&window, pump, &mut renderer, &assets, session, None)
 }
 

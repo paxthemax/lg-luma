@@ -1,6 +1,7 @@
 use super::Dock;
 use crate::{
     renderer::{Color, Draw, TextStyle},
+    small_str::SmallStr,
     state::{HOME_TILE_HEIGHT, HOME_TILE_WIDTH, Rect},
     view::{self, Assets, Scene},
 };
@@ -91,22 +92,19 @@ impl Cover {
 }
 
 fn icon(assets: &Assets, name: &str, r: Rect, tint: Color) -> Draw {
-    Draw::TintedImage(
-        assets
-            .root
-            .join(format!("ui-icons/{name}.lvec"))
-            .to_string_lossy()
-            .into_owned(),
-        r,
-        0.,
-        true,
-        tint,
-    )
+    Draw::TintedImage(assets.file(["ui-icons/", name, ".lvec"]), r, 0., true, tint)
 }
 
-fn line(label: String, style: TextStyle, x: f32, cy: f32, width: f32, color: Color) -> Draw {
+fn line(
+    label: impl Into<SmallStr>,
+    style: TextStyle,
+    x: f32,
+    cy: f32,
+    width: f32,
+    color: Color,
+) -> Draw {
     Draw::Text(
-        label,
+        label.into(),
         Rect::new(x, cy - 0.6 * style.size, width, 1.2 * style.size),
         style,
         color,

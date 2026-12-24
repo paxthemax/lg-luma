@@ -14,61 +14,6 @@ use usvg::{
 
 const MAX_VERTICES: usize = 1_000_000;
 
-// Keep the raw format for small meshes and those exceeding GLES u16 indices.
-// Byte planes group similar exponents, colours and small index deltas for IPK gzip.
-fn encode(width: f32, height: f32, vertices: &[[f32; 9]]) -> Vec<u8> {
-    let mut ids = std::collections::HashMap::new();
-    let mut unique = Vec::new();
-    let mut deltas = Vec::with_capacity(vertices.len());
-    let mut previous = 0u16;
-    for vertex in vertices {
-        let bits = vertex.map(f32::to_bits);
-        let id = *ids.entry(bits).or_insert_with(|| {
-            unique.push(bits);
-            unique.len() - 1
-        });
-        if id >= u16::MAX as usize {
-            break;
-        }
-        let id = id as u16;
-        deltas.push(id.wrapping_sub(previous));
-        previous = id;
-    }
-    let indexed = unique.len() <= u16::MAX as usize
-        && 4 + unique.len() * 36 + vertices.len() * 2 < vertices.len() * 36;
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(if indexed { b"LUMAVEC2" } else { b"LUMAVEC1" });
-    bytes.extend_from_slice(&width.to_le_bytes());
-    bytes.extend_from_slice(&height.to_le_bytes());
-    bytes.extend_from_slice(&(vertices.len() as u32).to_le_bytes());
-    if indexed {
-        bytes.extend_from_slice(&(unique.len() as u32).to_le_bytes());
-        for plane in 0..36 {
-            bytes.extend(unique.iter().map(|v| v[plane / 4].to_le_bytes()[plane % 4]));
-        }
-        for plane in 0..2 {
-            bytes.extend(deltas.iter().map(|d| d.to_le_bytes()[plane]));
-        }
-        // Verify every asset with the runtime decoder, including signed zero and order.
-        let (decoded, indices) = geometry::decode_indexed(&bytes[20..], vertices.len())
-            .expect("Invalid indexed artwork");
-        for (original, index) in vertices.iter().zip(indices) {
-            let start = usize::from(index) * 9;
-            assert!(
-                original
-                    .iter()
-                    .zip(&decoded[start..])
-                    .all(|(a, b)| a.to_bits() == b.to_bits())
-            );
-        }
-    } else {
-        for value in vertices.iter().flatten() {
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
-    }
-    bytes
-}
-
 #[derive(Deserialize)]
 struct Asset {
     source: PathBuf,
@@ -340,7 +285,10 @@ impl Compiler {
             builder.end(true);
         }
         let path = builder.build();
-        for triangle in geometry::tessellate(&path, self.tolerance, rule)?.chunks_exact(3) {
+        for triangle in geometry::tessellate(&path, self.tolerance, rule)?
+            .as_chunks::<3>()
+            .0
+        {
             self.triangle(
                 std::array::from_fn(|index| Vertex {
                     position: triangle[index].position,
@@ -484,7 +432,8 @@ fn run() -> Result<(), String> {
                 asset.source.display()
             ));
         }
-        let bytes = encode(width, height, &compiler.vertices);
+        let bytes = geometry::mesh::encode(width, height, &compiler.vertices)
+            .map_err(|e| format!("{}: {e}", asset.source.display()))?;
         fs::create_dir_all(asset.output.parent().ok_or("Invalid vector output path")?)
             .map_err(|e| e.to_string())?;
         let mut file = fs::File::create(&asset.output).map_err(|e| e.to_string())?;

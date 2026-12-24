@@ -49,7 +49,7 @@ pub(super) fn draw(
                 ..style
             };
             draw.push(Draw::Text(
-                value.clone(),
+                value.into(),
                 Rect::new(x, cy - 0.6 * font.size, w, 1.2 * font.size),
                 font,
                 [1., 1., 1., 0.82],

@@ -1,30 +1,30 @@
 //! A small GLES2-compatible GPU painter. Rust owns vector glyphs and the draw list;
 //! SDL only supplies the context. No browser, LVGL or Qt runtime.
-use crate::bidi::{is_hebrew, is_rtl, visual_line};
 use crate::{
-    font::Font,
+    fast_hash::{FastHasher, HashMap},
+    font::Faces,
     raster::{Size, Viewport},
+    small_str::SmallStr,
     state::Rect,
     vector,
 };
 use gl::types::*;
 use serde::Serialize;
 use std::{
-    collections::{HashMap, HashSet},
     ffi::{CStr, CString},
     path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
 };
 
+mod text;
+use text::{Setting, TextCache};
+
 pub type Color = [f32; 4];
 pub const WHITE: Color = [0.96, 0.96, 0.96, 1.];
 #[cfg(test)]
 #[path = "font-size-tests.rs"]
 mod font_size_tests;
-const GLYPH_GEOMETRY_BUDGET: usize = 8 * 1024 * 1024;
-const TEXT_GEOMETRY_BUDGET: usize = 32 * 1024 * 1024;
-const TEXT_RUN_LIMIT: usize = 512;
 const TEXTURE_BUDGET: usize = 48 * 1024 * 1024;
 /// Precomputed shadow coverage: at most this many texels per shadow and in total.
 const SHADOW_TEXELS: usize = 1024 * 1024;
@@ -70,33 +70,86 @@ impl TextStyle {
 /// Identifies what a scene would look like, so an unchanged scene need not be drawn again.
 /// App artwork counts by identity: a changed icon is a new shared image.
 pub fn fingerprint(commands: &[Draw]) -> u64 {
-    use std::hash::{DefaultHasher, Hasher};
-    let mut hasher = DefaultHasher::new();
+    use std::hash::Hasher;
+    let mut hasher = FastHasher::default();
     for command in commands {
-        let text = match command {
-            Draw::Glass(rect, radius, color) => format!("g{rect:?}{radius}{color:?}"),
-            Draw::Shape(rect, radius, blur, color) => format!("s{rect:?}{radius}{blur}{color:?}"),
-            Draw::RoundedGradient(rect, radius, top, bottom) => {
-                format!("r{rect:?}{radius}{top:?}{bottom:?}")
-            }
-            Draw::Shadow(rect, radius, blur, color) => format!("h{rect:?}{radius}{blur}{color:?}"),
-            Draw::Text(text, rect, style, color, centered) => {
-                format!("t{text}{rect:?}{style:?}{color:?}{centered}")
-            }
-            Draw::Image(path, rect, radius, contain) => format!("i{path}{rect:?}{radius}{contain}"),
-            Draw::TintedImage(path, rect, radius, contain, tint) => {
-                format!("n{path}{rect:?}{radius}{contain}{tint:?}")
-            }
-            Draw::AppImage(image, rect, radius, tint) => {
-                format!("a{:p}{rect:?}{radius}{tint:?}", Arc::as_ptr(image))
-            }
-            Draw::Clip(clip) => format!("c{clip:?}"),
-            Draw::EdgeFade(fade) => format!("e{fade:?}"),
-            Draw::Perspective(p) => format!("p{p:?}"),
+        let (tag, rect) = match command {
+            Draw::Glass(rect, ..) => (0, Some(*rect)),
+            Draw::Shape(rect, ..) => (1, Some(*rect)),
+            Draw::RoundedGradient(rect, ..) => (2, Some(*rect)),
+            Draw::Shadow(rect, ..) => (3, Some(*rect)),
+            Draw::Text(_, rect, ..) => (4, Some(*rect)),
+            Draw::Image(_, rect, ..) => (5, Some(*rect)),
+            Draw::TintedImage(_, rect, ..) => (6, Some(*rect)),
+            Draw::AppImage(_, rect, ..) => (7, Some(*rect)),
+            Draw::Clip(rect) => (8, *rect),
+            Draw::EdgeFade(_) => (9, None),
+            Draw::Perspective(_) => (10, None),
         };
-        hasher.write(text.as_bytes());
+        hasher.write_u64(tag << 1 | u64::from(rect.is_some()));
+        if let Some(rect) = rect {
+            hasher.floats(&[rect.x, rect.y, rect.w, rect.h]);
+        }
+        match command {
+            Draw::Glass(_, radius, color) => {
+                hasher.floats(color);
+                hasher.floats(&[*radius]);
+            }
+            Draw::Shape(_, radius, extra, color) | Draw::Shadow(_, radius, extra, color) => {
+                hasher.floats(color);
+                hasher.floats(&[*radius, *extra]);
+            }
+            Draw::RoundedGradient(_, radius, top, bottom) => {
+                hasher.floats(top);
+                hasher.floats(bottom);
+                hasher.floats(&[*radius]);
+            }
+            Draw::Text(text, _, style, color, centered) => {
+                hasher.text(text);
+                hasher.floats(color);
+                hasher.floats(&[style.size, style.tracking, style.line_height]);
+                hasher.write_u64(
+                    u64::from(style.weight) << 2
+                        | u64::from(style.align_right) << 1
+                        | u64::from(*centered),
+                );
+            }
+            Draw::Image(path, _, radius, contain) => {
+                hasher.text(path);
+                hasher.floats(&[*radius, f32::from(u8::from(*contain))]);
+            }
+            Draw::TintedImage(path, _, radius, contain, tint) => {
+                hasher.text(path);
+                hasher.floats(tint);
+                hasher.floats(&[*radius, f32::from(u8::from(*contain))]);
+            }
+            Draw::AppImage(image, _, radius, tint) => {
+                hasher.write_usize(Arc::as_ptr(image) as usize);
+                hasher.floats(tint);
+                hasher.floats(&[*radius]);
+            }
+            Draw::Clip(_) => {}
+            Draw::EdgeFade(fade) => {
+                hasher.write_u64(fade.is_some().into());
+                hasher.floats(&fade.unwrap_or_default());
+            }
+            Draw::Perspective(perspective) => hasher.floats(perspective),
+        }
     }
     hasher.finish()
+}
+
+/// Keys not used in `frame`, the longest unused first.
+fn oldest<K>(ages: impl Iterator<Item = (u64, K)>, frame: u64) -> Vec<K> {
+    let mut old: Vec<_> = ages.filter(|(used, _)| *used != frame).collect();
+    old.sort_unstable_by_key(|(used, _)| *used);
+    old.into_iter().map(|(_, key)| key).collect()
+}
+
+/// Plain numbers as the bytes the GPU reads.
+fn bytes_of<T: Copy>(values: &[T]) -> &[u8] {
+    // SAFETY: only called with f32, u16 and PaintVertex (all f32) slices: no padding bytes.
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), size_of_val(values)) }
 }
 
 #[derive(Clone)]
@@ -106,9 +159,9 @@ pub enum Draw {
     Shape(Rect, f32, f32, Color),
     RoundedGradient(Rect, f32, Color, Color),
     Shadow(Rect, f32, f32, Color),
-    Text(String, Rect, TextStyle, Color, bool),
-    Image(String, Rect, f32, bool),
-    TintedImage(String, Rect, f32, bool, Color),
+    Text(SmallStr, Rect, TextStyle, Color, bool),
+    Image(SmallStr, Rect, f32, bool),
+    TintedImage(SmallStr, Rect, f32, bool, Color),
     /// Installed icon and its backdrop, composited before opacity and edge fading.
     AppImage(Arc<crate::app_artwork::Artwork>, Rect, f32, Color),
     Clip(Option<Rect>),
@@ -124,34 +177,21 @@ struct Texture {
     /// Every texel has alpha 255: an untinted, unfaded draw of it hides what lies beneath.
     opaque: bool,
 }
+impl Texture {
+    fn bytes(&self) -> usize {
+        self.width as usize * self.height as usize * 4
+    }
+}
+struct Icon {
+    texture: Texture,
+    owner: std::sync::Weak<crate::app_artwork::Artwork>,
+}
 impl Drop for Texture {
     fn drop(&mut self) {
         unsafe {
             gl::DeleteTextures(1, &self.id);
         }
     }
-}
-
-struct Glyph {
-    geometry: Vec<luma_vector_geometry::Vertex>,
-    frame: u64,
-}
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct TextKey {
-    text: String,
-    weight: u16,
-    // Logical size, tracking, line height, available width and height.
-    layout: [u32; 5],
-    flags: u8,
-}
-
-struct TextRun {
-    x_extent: Option<[f32; 3]>,
-    mesh: Option<vector::Mesh>,
-    missing_glyphs: usize,
-    failures: usize,
-    frame: u64,
 }
 
 #[derive(Clone, Serialize)]
@@ -241,8 +281,10 @@ impl RenderStats {
 enum BatchKind {
     Paint {
         texture: GLuint,
+        /// First quad and number of quads.
         start: usize,
         count: usize,
+        traits: Traits,
         backdrop: Option<[[u8; 3]; 2]>,
         /// Drawn without blending: lets the GPU discard hidden fragments beneath.
         opaque: bool,
@@ -250,14 +292,16 @@ enum BatchKind {
         interior: bool,
     },
     Vector {
-        path: String,
+        path: SmallStr,
         rect: Rect,
         tint: Color,
     },
     Text {
-        key: TextKey,
+        run: u64,
+        size: f32,
         origin: [f32; 2],
         tint: Color,
+        program: GLuint,
     },
 }
 
@@ -275,12 +319,55 @@ struct MeshState {
     program: GLuint,
     /// The vertex array object bound for meshes (None after the paint path bound its own).
     vertex_array: Option<GLuint>,
-    vector_tint: Option<Color>,
-    text_tint: Option<Color>,
-    vector_scale: Option<[f32; 2]>,
-    text_scale: Option<[f32; 2]>,
-    fringe: Option<f32>,
+    vector: MeshUniforms,
+    /// A frame draws all its text with one of the text programs.
+    text: MeshUniforms,
+}
+
+#[derive(Default)]
+struct MeshUniforms {
+    tint: Option<Color>,
+    scale: Option<[f32; 2]>,
     embolden: Option<f32>,
+}
+
+/// A quad's attributes, to interpolate over parts of it.
+struct Face {
+    rect: Rect,
+    uv: [f32; 4],
+    radius: f32,
+    border: f32,
+    colors: [Color; 2],
+}
+
+impl Face {
+    fn traits(&self) -> Traits {
+        Traits::of(self.radius, self.border, &self.colors)
+    }
+
+    /// Adds the part [x0, y0, x1, y1] with the attributes the whole quad interpolates there.
+    fn part(&self, vertices: &mut Vec<PaintVertex>, part: [f32; 4]) {
+        let Self {
+            rect, uv, colors, ..
+        } = self;
+        vertices.extend([(0, 1), (2, 1), (0, 3), (2, 3)].map(|(x, y)| {
+            let (px, py) = (part[x], part[y]);
+            let fx = (px - rect.x) / rect.w;
+            let fy = (py - rect.y) / rect.h;
+            PaintVertex {
+                position: [px, py],
+                uv: [uv[0] + fx * (uv[2] - uv[0]), uv[1] + fy * (uv[3] - uv[1])],
+                color: std::array::from_fn(|i| colors[0][i] + (colors[1][i] - colors[0][i]) * fy),
+                shape: [
+                    (fx - 0.5) * rect.w,
+                    (fy - 0.5) * rect.h,
+                    rect.w / 2.,
+                    rect.h / 2.,
+                ],
+                params: [self.radius, self.border],
+            }
+        }));
+    }
 }
 
 /// A region of a quad drawn differently from the rest of it.
@@ -311,7 +398,7 @@ thread_local! {
     /// Uniform locations by program and name: the driver's lookup is a string search,
     /// and every batch sets a few uniforms. Cleared whenever programs are (re)created.
     static UNIFORMS: std::cell::RefCell<HashMap<(GLuint, usize), GLint>> =
-        std::cell::RefCell::new(HashMap::new());
+        std::cell::RefCell::new(HashMap::default());
 }
 
 /// `name` must be a static C string literal (its address is the cache key).
@@ -324,9 +411,27 @@ unsafe fn uniform_location(program: GLuint, name: *const std::ffi::c_char) -> GL
     })
 }
 
+/// One corner of a painted quad, as paint.vert reads it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PaintVertex {
+    position: [f32; 2],
+    uv: [f32; 2],
+    color: Color,
+    /// Position relative to the shape's centre, and the shape's half size.
+    shape: [f32; 4],
+    /// Corner radius and border width, or a negative selector (see paint.frag).
+    params: [f32; 2],
+}
+
+/// The most quads 16-bit indices reach.
+const MAX_QUADS: usize = u16::MAX as usize / 4;
+
 // The paint vertex layout is shared by the VAO, startup pass and GLES fallback.
-unsafe fn bind_paint_attributes() {
+unsafe fn bind_paint(buffer: GLuint, indices: GLuint) {
     unsafe {
+        gl::BindBuffer(gl::ARRAY_BUFFER, buffer);
+        gl::BindBuffer(gl::ELEMENT_ARRAY_BUFFER, indices);
         let mut offset = 0;
         for (index, size) in [2, 2, 4, 4, 2].into_iter().enumerate() {
             gl::EnableVertexAttribArray(index as u32);
@@ -335,11 +440,49 @@ unsafe fn bind_paint_attributes() {
                 size,
                 gl::FLOAT,
                 gl::FALSE,
-                56,
+                size_of::<PaintVertex>() as GLint,
                 (offset * size_of::<f32>()) as *const _,
             );
             offset += size as usize;
         }
+    }
+}
+
+/// What every quad of a batch has in common, for choosing a short shader without reading
+/// the vertices again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Traits(u8);
+
+impl Traits {
+    /// Wallpaper with folded full-screen fills.
+    const FOLDED: u8 = 1;
+    const SHADOW: u8 = 1 << 1;
+    /// Glass, or the baked core of it.
+    const GLASS: u8 = 1 << 2;
+    /// A filled rounded rect without a border.
+    const FILL: u8 = 1 << 3;
+    /// A plain image without corners.
+    const SQUARE: u8 = 1 << 4;
+    /// Untinted.
+    const WHITE: u8 = 1 << 5;
+    /// Filled or bordered, with a crisp edge.
+    const EDGED: u8 = 1 << 6;
+
+    fn of(radius: f32, border: f32, colors: &[Color]) -> Self {
+        let bit = |condition: bool, bit: u8| if condition { bit } else { 0 };
+        Self(
+            bit(radius == -2., Self::FOLDED)
+                | bit(radius >= 0. && border < 0. && border > -999., Self::SHADOW)
+                | bit(border == -1000. || border == -2000., Self::GLASS)
+                | bit(radius >= 0. && border == 0., Self::FILL)
+                | bit(radius == -1., Self::SQUARE)
+                | bit(colors.iter().all(|color| *color == [1.; 4]), Self::WHITE)
+                | bit(radius >= 0. && border >= 0., Self::EDGED),
+        )
+    }
+
+    fn all(self, bits: u8) -> bool {
+        self.0 & bits == bits
     }
 }
 
@@ -348,7 +491,7 @@ fn full_screen(rect: &Rect) -> bool {
 }
 
 /// An opaque, untinted, square full-screen image: the wallpaper that scrims can fold into.
-fn plain_wallpaper(command: &Draw) -> Option<&str> {
+fn plain_wallpaper(command: &Draw) -> Option<&SmallStr> {
     match command {
         Draw::Image(path, rect, radius, false) if full_screen(rect) && *radius <= 0. => Some(path),
         Draw::TintedImage(path, rect, radius, false, tint)
@@ -529,31 +672,30 @@ impl Drop for PaintPrograms {
 }
 
 impl PaintPrograms {
-    /// Use a short shader only if every triangle in this batch takes the same paint path.
-    fn select(&self, vertices: &[f32], interior: bool, app: bool, fallback: GLuint) -> GLuint {
-        let all = |predicate: fn(&[f32]) -> bool| vertices.chunks_exact(14).all(predicate);
-        if all(|v| v[12] == -2.) {
+    /// Use a short shader only if every quad in this batch takes the same paint path.
+    fn select(&self, traits: Traits, interior: bool, app: bool, fallback: GLuint) -> GLuint {
+        if traits.all(Traits::FOLDED) {
             return self.folded;
         }
-        if all(|v| v[12] >= 0. && v[13] < 0. && v[13] > -999.) {
+        if traits.all(Traits::SHADOW) {
             return self.shadow;
         }
         // Glass (border -1000) only takes an interior batch from a baked split (see build).
-        if all(|v| v[13] == -1000. || v[13] == -2000.) {
+        if traits.all(Traits::GLASS) {
             return if interior { self.glass } else { self.glass_rim };
         }
-        let inside = interior && all(|v| v[12] >= 0. && v[13] == 0.);
+        let inside = interior && traits.all(Traits::FILL);
         if inside && app {
             return self.app;
         }
-        if all(|v| v[12] == -1.) || (inside && !app) {
-            return if all(|v| v[4..8] == [1.; 4]) {
+        if inside || traits.all(Traits::SQUARE) {
+            return if traits.all(Traits::WHITE) {
                 self.texture
             } else {
                 self.tinted
             };
         }
-        match (app, all(|v| v[12] >= 0. && v[13] >= 0.)) {
+        match (app, traits.all(Traits::EDGED)) {
             (false, true) => self.shape,
             (true, true) => self.app_shape,
             _ => fallback,
@@ -569,13 +711,17 @@ pub struct Renderer {
     glass_interior: Option<GlassInterior>,
     /// This frame's baked interior texture, when glass may be split (set before build).
     glass_split: Option<GLuint>,
-    applied_fade: Option<[f32; 4]>,
+    /// What every program's edge fade and perspective are set to; None when unknown.
+    applied_fade: Option<Option<[f32; 4]>>,
+    applied_perspective: Option<[f32; 3]>,
     paint_size: Option<Size>,
     glass_uniforms: Option<(bool, f32)>,
     paint_programs: Option<PaintPrograms>,
     program: GLuint,
     vector_program: GLuint,
-    text_program: GLuint,
+    /// For multisampled targets and with an antialiasing fringe (see text_program).
+    text_programs: [Option<GLuint>; 2],
+    shader_prefixes: [String; 2],
     text_embolden: f32,
     buffer: GLuint,
     vao: GLuint,
@@ -584,19 +730,24 @@ pub struct Renderer {
     /// With vertex arrays: the paint attributes over `buffer`, set up once (else 0).
     paint_array: GLuint,
     white: Texture,
-    font_directory: PathBuf,
-    fonts: HashMap<u16, Font>,
-    failed_fonts: HashSet<u16>,
-    glyphs: HashMap<(char, u16), Glyph>,
-    text_runs: HashMap<TextKey, TextRun>,
-    textures: HashMap<String, Option<Texture>>,
+    text: TextCache,
+    textures: HashMap<SmallStr, Option<Texture>>,
+    texture_bytes: usize,
+    /// Installed-app and widget images. Only the GPU holds their pixels, so they stay for as
+    /// long as their artwork does; the artwork cache bounds them.
+    icons: HashMap<SmallStr, Icon>,
     /// Shadow coverage by drawable size, radius and blur (bits), computed once on the CPU.
     shadows: HashMap<(u32, u32, u32, u32), Texture>,
     /// Shadows seen without a texture yet: (quad, radius, blur), prepared while idle.
     pending_shadows: Vec<(Rect, f32, f32)>,
     preparing_shadow: bool,
-    vectors: HashMap<String, Option<vector::Mesh>>,
-    vertices: Vec<f32>,
+    vectors: HashMap<SmallStr, Option<vector::Mesh>>,
+    vector_bytes: usize,
+    /// Four per quad, drawn through `quad_indices`.
+    vertices: Vec<PaintVertex>,
+    quad_indices: GLuint,
+    /// Quads `quad_indices` covers so far.
+    indexed_quads: usize,
     batches: Vec<Batch>,
     perspective: [f32; 3],
     clip: Option<Rect>,
@@ -607,11 +758,7 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    pub fn new(directory: &Path, gles: bool, text_embolden: f32) -> Result<Self, String> {
-        let mut fonts = HashMap::new();
-        // Open only the common face. Metrics and outlines stay lazy even when
-        // the much larger CJK fallback is needed later.
-        fonts.insert(400, load_font(directory, 400)?);
+    pub fn new(faces: Faces, gles: bool, text_embolden: f32) -> Result<Self, String> {
         let mut max_texture_size = 0;
         let mut max_viewport = [0; 2];
         let mut precision = 0;
@@ -714,7 +861,7 @@ impl Renderer {
         let vector_program = match link(
             &(vertex_prefix.clone() + include_str!("shaders/vector.vert")),
             &(fragment_prefix.clone() + include_str!("shaders/vector.frag")),
-            &[c"a_position", c"a_offset", c"a_color", c"a_coverage"],
+            &[c"a_position", c"a_edge", c"a_color"],
         ) {
             Ok(program) => program,
             Err(error) => {
@@ -722,12 +869,14 @@ impl Renderer {
                 return Err(error);
             }
         };
-        let text_program = match link(
-            &(vertex_prefix + include_str!("shaders/text.vert")),
-            &(fragment_prefix + include_str!("shaders/text.frag")),
-            &[c"a_position", c"a_offset", c"a_origin", c"a_coverage"],
-        ) {
-            Ok(program) => program,
+        // The window's sample count decides which text program every frame uses.
+        let mut samples = 0;
+        unsafe { gl::GetIntegerv(gl::SAMPLES, &mut samples) };
+        let soft = samples <= 1;
+        let shader_prefixes = [vertex_prefix, fragment_prefix];
+        let mut text_programs = [None; 2];
+        match link_text(&shader_prefixes, soft) {
+            Ok(program) => text_programs[usize::from(soft)] = Some(program),
             Err(error) => {
                 unsafe {
                     gl::DeleteProgram(program);
@@ -735,8 +884,9 @@ impl Renderer {
                 }
                 return Err(error);
             }
-        };
+        }
         let mut buffer = 0;
+        let mut quad_indices = 0;
         let mut vao = 0;
         let vertex_arrays;
         let mut paint_array = 0;
@@ -746,6 +896,7 @@ impl Renderer {
                 gl::BindVertexArray(vao);
             }
             gl::GenBuffers(1, &mut buffer);
+            gl::GenBuffers(1, &mut quad_indices);
             // Meshes record their attribute setup in vertex array objects where the context
             // has them (desktop core, GLES 3): TV drivers charge for every state call.
             vertex_arrays = gl::GenVertexArrays::is_loaded()
@@ -757,8 +908,7 @@ impl Renderer {
             if vertex_arrays {
                 gl::GenVertexArrays(1, &mut paint_array);
                 gl::BindVertexArray(paint_array);
-                gl::BindBuffer(gl::ARRAY_BUFFER, buffer);
-                bind_paint_attributes();
+                bind_paint(buffer, quad_indices);
                 gl::BindVertexArray(vao);
             }
             gl::Enable(gl::BLEND);
@@ -773,7 +923,7 @@ impl Renderer {
             gl::Disable(gl::DEPTH_TEST);
             gl::PixelStorei(gl::UNPACK_ALIGNMENT, 1);
         }
-        let white = texture(1, 1, &[255; 4]);
+        let white = texture(1, 1, &[255; 4], true);
         Ok(Self {
             transparent: false,
             program,
@@ -781,28 +931,31 @@ impl Renderer {
             glass_interior: None,
             glass_split: None,
             applied_fade: None,
+            applied_perspective: None,
             paint_size: None,
             glass_uniforms: None,
             paint_programs,
             vector_program,
-            text_program,
+            text_programs,
+            shader_prefixes,
             text_embolden,
             buffer,
             vao,
             vertex_arrays,
             paint_array,
             white,
-            font_directory: directory.into(),
-            fonts,
-            failed_fonts: HashSet::new(),
-            glyphs: HashMap::new(),
-            text_runs: HashMap::new(),
-            textures: HashMap::new(),
-            shadows: HashMap::new(),
+            text: TextCache::new(faces),
+            textures: HashMap::default(),
+            texture_bytes: 0,
+            icons: HashMap::default(),
+            shadows: HashMap::default(),
             pending_shadows: Vec::new(),
             preparing_shadow: false,
-            vectors: HashMap::new(),
-            vertices: Vec::with_capacity(65536),
+            vectors: HashMap::default(),
+            vector_bytes: 0,
+            vertices: Vec::with_capacity(1024),
+            quad_indices,
+            indexed_quads: 0,
             batches: Vec::new(),
             perspective: [0.; 3],
             clip: None,
@@ -820,101 +973,24 @@ impl Renderer {
         })
     }
 
-    fn ensure_font(&mut self, id: u16) -> bool {
-        if self.fonts.contains_key(&id) {
-            return true;
-        }
-        if self.failed_fonts.contains(&id) {
-            return false;
-        }
-        match load_font(&self.font_directory, id) {
-            Ok(font) => {
-                self.fonts.insert(id, font);
-                true
-            }
-            Err(error) => {
-                eprintln!("{error}");
-                self.failed_fonts.insert(id);
-                false
-            }
-        }
-    }
-
-    fn glyph(&mut self, c: char, font: u16) -> Result<&[luma_vector_geometry::Vertex], String> {
-        let key = (c, font);
-        if !self.glyphs.contains_key(&key) {
-            let started = Instant::now();
-            let geometry = self.fonts[&font].geometry(c)?;
-            self.stats.glyph_ms += started.elapsed().as_secs_f64() * 1000.;
-            self.glyphs.insert(
-                key,
-                Glyph {
-                    geometry,
-                    frame: self.frame,
-                },
-            );
-            self.stats.glyph_tessellations += 1;
-        }
-        let glyph = self.glyphs.get_mut(&key).unwrap();
-        glyph.frame = self.frame;
-        Ok(&glyph.geometry)
-    }
-
-    /// Whether idle preparation may add text runs without evicting ones it prepared earlier:
-    /// a quarter of the cache stays free for what the next frames draw.
+    /// Whether idle preparation may add text runs without evicting ones it prepared earlier.
     pub fn text_cache_has_room(&self) -> bool {
-        let bytes: usize = self
-            .text_runs
-            .values()
-            .map(|run| run.mesh.as_ref().map_or(0, |mesh| mesh.bytes))
-            .sum();
-        self.text_runs.len() < TEXT_RUN_LIMIT * 3 / 4 && bytes < TEXT_GEOMETRY_BUDGET * 3 / 4
+        self.text.has_room()
     }
 
-    fn trim_text_geometry(&mut self) {
-        let glyph_bytes =
-            |glyph: &Glyph| glyph.geometry.len() * size_of::<luma_vector_geometry::Vertex>();
-        let mut bytes: usize = self.glyphs.values().map(glyph_bytes).sum();
-        if bytes > GLYPH_GEOMETRY_BUDGET || self.glyphs.len() > 4096 {
-            let mut old: Vec<_> = self
-                .glyphs
-                .iter()
-                .filter(|(_, glyph)| glyph.frame != self.frame)
-                .map(|(key, glyph)| (*key, glyph.frame))
-                .collect();
-            old.sort_by_key(|(_, frame)| *frame);
-            for (key, _) in old {
-                if bytes <= GLYPH_GEOMETRY_BUDGET && self.glyphs.len() <= 4096 {
-                    break;
-                }
-                if let Some(glyph) = self.glyphs.remove(&key) {
-                    bytes -= glyph_bytes(&glyph);
-                }
-            }
-        }
-        let run_bytes = |run: &TextRun| run.mesh.as_ref().map_or(0, |mesh| mesh.bytes);
-        let mut bytes: usize = self.text_runs.values().map(run_bytes).sum();
-        if bytes > TEXT_GEOMETRY_BUDGET || self.text_runs.len() > TEXT_RUN_LIMIT {
-            let mut old: Vec<_> = self
-                .text_runs
-                .iter()
-                .filter(|(_, run)| run.frame != self.frame)
-                .map(|(key, run)| (key.clone(), run.frame))
-                .collect();
-            old.sort_by_key(|(_, frame)| *frame);
-            for (key, _) in old {
-                if bytes <= TEXT_GEOMETRY_BUDGET && self.text_runs.len() <= TEXT_RUN_LIMIT {
-                    break;
-                }
-                if let Some(run) = self.text_runs.remove(&key) {
-                    bytes -= run_bytes(&run);
-                }
-            }
-        }
-        self.stats.cached_glyphs = self.glyphs.len();
-        self.stats.glyph_geometry_bytes = self.glyphs.values().map(glyph_bytes).sum();
-        self.stats.cached_text_runs = self.text_runs.len();
-        self.stats.text_geometry_bytes = self.text_runs.values().map(run_bytes).sum();
+    /// The text program for multisampled targets, or the one drawing its own antialiasing
+    /// fringe (`soft`). The second one is linked when first needed: a TV window uses one kind,
+    /// and only pictures for the companion page use the other.
+    fn text_program(&mut self, soft: bool) -> GLuint {
+        let index = usize::from(soft);
+        *self.text_programs[index].get_or_insert_with(|| {
+            // Uniforms of a new program start out unset.
+            self.applied_fade = None;
+            self.applied_perspective = None;
+            link_text(&self.shader_prefixes, soft)
+                .inspect_err(|error| eprintln!("Luma text shader: {error}"))
+                .unwrap_or(0)
+        })
     }
 
     fn quad(
@@ -975,19 +1051,23 @@ impl Renderer {
             let x1 = (hole.x + hole.w).min(rect.x + rect.w);
             let y1 = (hole.y + hole.h).min(rect.y + rect.h);
             if x1 - x0 >= 8. && y1 - y0 >= 8. {
-                let start = self.vertices.len() / 14;
+                let face = Face {
+                    rect,
+                    uv,
+                    radius,
+                    border,
+                    colors,
+                };
+                let traits = face.traits();
+                let start = self.quads();
                 let (left, top) = (rect.x, rect.y);
                 let (right, bottom) = (rect.x + rect.w, rect.y + rect.h);
-                let mut count = 0;
                 for strip in strips([left, top, right, bottom], [x0, y0, x1, y1]) {
-                    self.quad_part(rect, strip, uv, radius, border, colors);
-                    count += 6;
+                    face.part(&mut self.vertices, strip);
                 }
-                if count > 0 {
-                    self.paint_batch(start, count, texture, backdrop, false, false);
-                }
+                self.paint_batch(start, traits, texture, backdrop, false, false);
                 if !matches!(region, Hole::Skip(_)) {
-                    let start = self.vertices.len() / 14;
+                    let start = self.quads();
                     let core = [x0, y0, x1, y1];
                     let hidden = if let Hole::CoveredGlass(_, cover) = region {
                         let a = x0.max((cover.x * scale).ceil() / scale);
@@ -1000,77 +1080,35 @@ impl Renderer {
                     };
                     if let Some(hidden) = hidden {
                         for strip in strips(core, hidden) {
-                            self.quad_part(rect, strip, uv, radius, border, colors);
+                            face.part(&mut self.vertices, strip);
                         }
                     } else {
-                        self.quad_part(rect, core, uv, radius, border, colors);
+                        face.part(&mut self.vertices, core);
                     }
                     let opaque = matches!(region, Hole::Opaque(_));
-                    let count = self.vertices.len() / 14 - start;
-                    if count > 0 {
-                        self.paint_batch(start, count, texture, backdrop, opaque, true);
-                    }
+                    self.paint_batch(start, traits, texture, backdrop, opaque, true);
                 }
                 return;
             }
         }
-        let start = self.vertices.len() / 14;
-        for (x, y) in [(0., 0.), (1., 0.), (0., 1.), (0., 1.), (1., 0.), (1., 1.)] {
-            let color = colors[y as usize];
-            self.vertices.extend_from_slice(&[
-                rect.x + x * rect.w,
-                rect.y + y * rect.h,
-                uv[0] + x * (uv[2] - uv[0]),
-                uv[1] + y * (uv[3] - uv[1]),
-                color[0],
-                color[1],
-                color[2],
-                color[3],
-                (x - 0.5) * rect.w,
-                (y - 0.5) * rect.h,
-                rect.w / 2.,
-                rect.h / 2.,
-                radius,
-                border,
-            ]);
+        let start = self.quads();
+        let half = [rect.w / 2., rect.h / 2.];
+        for (x, y) in [(0., 0.), (1., 0.), (0., 1.), (1., 1.)] {
+            self.vertices.push(PaintVertex {
+                position: [rect.x + x * rect.w, rect.y + y * rect.h],
+                uv: [uv[0] + x * (uv[2] - uv[0]), uv[1] + y * (uv[3] - uv[1])],
+                color: colors[y as usize],
+                shape: [(x - 0.5) * rect.w, (y - 0.5) * rect.h, half[0], half[1]],
+                params: [radius, border],
+            });
         }
-        self.paint_batch(start, 6, texture, backdrop, false, false);
+        let traits = Traits::of(radius, border, &colors);
+        self.paint_batch(start, traits, texture, backdrop, false, false);
     }
 
-    /// Six paint vertices for the part [x0, y0, x1, y1] of `rect`, with the same attributes
-    /// the whole quad interpolates there.
-    fn quad_part(
-        &mut self,
-        rect: Rect,
-        part: [f32; 4],
-        uv: [f32; 4],
-        radius: f32,
-        border: f32,
-        colors: [Color; 2],
-    ) {
-        for (x, y) in [(0, 1), (2, 1), (0, 3), (0, 3), (2, 1), (2, 3)] {
-            let (px, py) = (part[x], part[y]);
-            let fx = (px - rect.x) / rect.w;
-            let fy = (py - rect.y) / rect.h;
-            let color: [f32; 4] =
-                std::array::from_fn(|i| colors[0][i] + (colors[1][i] - colors[0][i]) * fy);
-            self.vertices.extend_from_slice(&[
-                px,
-                py,
-                uv[0] + fx * (uv[2] - uv[0]),
-                uv[1] + fy * (uv[3] - uv[1]),
-                color[0],
-                color[1],
-                color[2],
-                color[3],
-                (fx - 0.5) * rect.w,
-                (fy - 0.5) * rect.h,
-                rect.w / 2.,
-                rect.h / 2.,
-                radius,
-                border,
-            ]);
-        }
+    /// Complete quads so far.
+    fn quads(&self) -> usize {
+        self.vertices.len() / 4
     }
 
     /// The interior of an app face or image that completely covers earlier draws.
@@ -1163,8 +1201,8 @@ impl Renderer {
             return;
         }
         *strip_count += count;
-        for vertex in self.vertices[start * 14..(start + count) * 14].chunks_exact_mut(14) {
-            vertex[13] = -2000.;
+        for vertex in &mut self.vertices[start * 4..(start + count) * 4] {
+            vertex.params[1] = -2000.;
         }
         self.batches.pop();
     }
@@ -1189,25 +1227,13 @@ impl Renderer {
         }
         let started = Instant::now();
         let (mut texture, mut framebuffer, mut buffer, mut previous) = (0, 0, 0, 0);
-        let mut quad: Vec<f32> = Vec::with_capacity(6 * 14);
-        for (x, y) in [(0., 0.), (1., 0.), (0., 1.), (0., 1.), (1., 0.), (1., 1.)] {
-            quad.extend_from_slice(&[
-                x * 1920.,
-                y * 1080.,
-                0.,
-                0.,
-                1.,
-                1.,
-                1.,
-                1.,
-                0.,
-                0.,
-                0.,
-                0.,
-                0.,
-                0.,
-            ]);
-        }
+        let quad = [(0., 0.), (1., 0.), (0., 1.), (1., 1.)].map(|(x, y)| PaintVertex {
+            position: [x * 1920., y * 1080.],
+            uv: [0.; 2],
+            color: [1.; 4],
+            shape: [0.; 4],
+            params: [0.; 2],
+        });
         let complete = unsafe {
             gl::GetIntegerv(gl::FRAMEBUFFER_BINDING, &mut previous);
             gl::GenTextures(1, &mut texture);
@@ -1253,15 +1279,14 @@ impl Renderer {
                     gl::BindVertexArray(self.vao);
                 }
                 gl::GenBuffers(1, &mut buffer);
-                gl::BindBuffer(gl::ARRAY_BUFFER, buffer);
+                bind_paint(buffer, self.quad_indices);
                 gl::BufferData(
                     gl::ARRAY_BUFFER,
-                    (quad.len() * size_of::<f32>()) as isize,
+                    size_of_val(&quad) as isize,
                     quad.as_ptr().cast(),
                     gl::STATIC_DRAW,
                 );
-                bind_paint_attributes();
-                gl::DrawArrays(gl::TRIANGLES, 0, 6);
+                gl::DrawArrays(gl::TRIANGLE_STRIP, 0, 4);
                 gl::DeleteBuffers(1, &buffer);
                 gl::Enable(gl::BLEND);
             }
@@ -1377,7 +1402,7 @@ impl Renderer {
                 .iter()
                 .flat_map(|&alpha| [255, 255, 255, alpha])
                 .collect();
-            texture(width, height, &rgba)
+            texture(width, height, &rgba, false)
         };
         texture.frame = frame;
         let id = texture.id;
@@ -1427,37 +1452,51 @@ impl Renderer {
         if self.vectors.contains_key(path) {
             return false;
         }
-        let mesh = vector::Mesh::load(Path::new(path))
-            .map_err(|error| eprintln!("{error}"))
-            .ok();
-        self.vectors.insert(path.into(), mesh);
+        self.load_vector(path.into());
         true
     }
 
-    /// Uploads an image decoded elsewhere, so its first draw does not decode it.
-    pub fn adopt_image(&mut self, path: String, image: Option<image::RgbaImage>) {
-        if self.textures.contains_key(&path) {
-            return;
-        }
-        let texture = image.map(|image| {
-            let mut texture = texture(image.width(), image.height(), image.as_raw());
-            texture.frame = self.frame;
-            texture
-        });
-        self.textures.insert(path, texture);
+    fn load_vector(&mut self, path: SmallStr) {
+        let mesh = vector::Mesh::load(path.as_ref())
+            .map_err(|error| eprintln!("{error}"))
+            .ok();
+        self.vector_bytes += mesh.as_ref().map_or(0, |mesh| mesh.bytes);
+        self.vectors.insert(path, mesh);
     }
 
-    /// Appends `count` paint vertices from `start`, merged into the previous batch when it uses
-    /// the same texture, clip and fade.
+    /// Uploads an image decoded elsewhere, so its first draw does not decode it.
+    pub fn adopt_image(&mut self, path: &str, image: Option<crate::pixels::Pixels>) {
+        if !self.textures.contains_key(path) {
+            self.insert_texture(path.into(), image);
+        }
+    }
+
+    fn insert_texture(&mut self, key: SmallStr, image: Option<crate::pixels::Pixels>) {
+        let texture = image.map(|image| {
+            let mut texture = texture(image.width, image.height, image.bytes(), image.opaque);
+            texture.frame = self.frame;
+            self.texture_bytes += texture.bytes();
+            texture
+        });
+        self.textures.insert(key, texture);
+    }
+
+    /// Appends the quads added since `start`, merged into the previous batch when it uses the
+    /// same texture, clip and fade.
     fn paint_batch(
         &mut self,
         start: usize,
-        count: usize,
+        traits: Traits,
         texture: GLuint,
         backdrop: Option<[[u8; 3]; 2]>,
         opaque: bool,
         interior: bool,
     ) {
+        let count = self.quads() - start;
+        if count == 0 || start + count > MAX_QUADS {
+            self.vertices.truncate(start * 4);
+            return;
+        }
         if let Some(batch) = self.batches.last_mut() {
             let same_clip = match (batch.clip, self.clip) {
                 (None, None) => true,
@@ -1470,6 +1509,7 @@ impl Renderer {
                 && let BatchKind::Paint {
                     texture: previous,
                     count: batch_count,
+                    traits: batch_traits,
                     backdrop: previous_backdrop,
                     opaque: previous_opaque,
                     interior: previous_interior,
@@ -1481,6 +1521,7 @@ impl Renderer {
                 && *previous_interior == interior
             {
                 *batch_count += count;
+                batch_traits.0 &= traits.0;
                 return;
             }
         }
@@ -1490,6 +1531,7 @@ impl Renderer {
                 texture,
                 start,
                 count,
+                traits,
                 backdrop,
                 opaque,
                 interior,
@@ -1515,66 +1557,38 @@ impl Renderer {
             }
             (m, k)
         };
-        let start = self.vertices.len() / 14;
+        let start = self.quads();
         for strip in 0..STRIPS {
-            let rows = [
-                strip as f32 / STRIPS as f32,
-                (strip + 1) as f32 / STRIPS as f32,
-            ];
-            let folds = rows.map(fold);
-            for (x, row) in [(0., 0), (1., 0), (0., 1), (0., 1), (1., 0), (1., 1)] {
-                let (m, k) = folds[row];
-                let t = rows[row];
-                self.vertices.extend_from_slice(&[
-                    rect.x + x * rect.w,
-                    rect.y + t * rect.h,
-                    x,
-                    t,
-                    m[0],
-                    m[1],
-                    m[2],
-                    1.,
-                    k[0],
-                    k[1],
-                    k[2],
-                    0.,
-                    -2.,
-                    0.,
-                ]);
+            let rows = [strip, strip + 1].map(|row| row as f32 / STRIPS as f32);
+            for t in rows {
+                let (m, k) = fold(t);
+                self.vertices.extend([0., 1.].map(|x| PaintVertex {
+                    position: [rect.x + x * rect.w, rect.y + t * rect.h],
+                    uv: [x, t],
+                    color: [m[0], m[1], m[2], 1.],
+                    shape: [k[0], k[1], k[2], 0.],
+                    params: [-2., 0.],
+                }));
             }
         }
-        self.paint_batch(
-            start,
-            STRIPS * 6,
-            texture,
-            None,
-            opaque && self.fade.is_none(),
-            false,
-        );
+        let opaque = opaque && self.fade.is_none();
+        let traits = Traits(Traits::FOLDED);
+        self.paint_batch(start, traits, texture, None, opaque, false);
     }
 
-    fn text_key(
-        &self,
-        text: &str,
-        rect: Rect,
-        style: TextStyle,
-        centered: bool,
-        size_f: f32,
-    ) -> TextKey {
-        TextKey {
-            text: text.into(),
-            weight: style.weight,
-            layout: [
-                size_f.to_bits(),
-                style.tracking.to_bits(),
-                style.line_height.to_bits(),
-                rect.w.to_bits(),
-                rect.h.to_bits(),
-            ],
-            flags: u8::from(style.align_right)
-                | (u8::from(centered) << 1)
-                | (u8::from(self.stats.multisample_samples > 1) << 2)
-                | (u8::from(style.size >= 32.) << 3),
+    fn text_setting(&self, rect: Rect, style: TextStyle, centered: bool) -> Setting {
+        Setting {
+            style,
+            // Keep layout logical, but use the same pixel-sized em for metrics and outlines.
+            size: physical_font_size(
+                style.size,
+                self.stats.viewport.text_scale(),
+                self.stats.font_size_snapping,
+            ),
+            width: rect.w,
+            height: rect.h,
+            centered,
+            soft: self.stats.multisample_samples <= 1,
         }
     }
 
@@ -1583,11 +1597,9 @@ impl Renderer {
     pub fn damage_bounds(&self, command: &Draw) -> Option<Rect> {
         let mut bounds = crate::damage::bounds(command)?;
         if let Draw::Text(text, rect, style, _, centered) = command {
-            let scale = self.stats.viewport.text_scale();
-            let size = physical_font_size(style.size, scale, self.stats.font_size_snapping);
-            let key = self.text_key(text, *rect, *style, *centered, size);
-            if let Some(run) = self.text_runs.get(&key)
-                && let Some([left, right, offset]) = run.x_extent
+            let setting = self.text_setting(*rect, *style, *centered);
+            if let Some(run) = self.text.find(setting.key(text), text, &setting)
+                && let Some([left, right, offset]) = run.extent
             {
                 let sx = self.stats.viewport.width as f32 / 1920.;
                 let padding = (2. + offset * (0.5 + 2. * self.text_embolden.abs())) / sx.max(0.001);
@@ -1598,21 +1610,15 @@ impl Renderer {
         Some(bounds)
     }
 
-    fn text(&mut self, text: &str, rect: Rect, style: TextStyle, color: Color, centered: bool) {
-        let viewport = self.stats.viewport;
-        // Keep layout logical, but use the same pixel-sized em for metrics and
-        // outlines. The effective size in TextKey separates density-dependent runs.
-        let size_f = physical_font_size(
-            style.size,
-            viewport.text_scale(),
-            self.stats.font_size_snapping,
-        );
-        self.stats.max_logical_font_px = self.stats.max_logical_font_px.max(size_f);
+    fn text(&mut self, text: &SmallStr, rect: Rect, style: TextStyle, tint: Color, centered: bool) {
+        let setting = self.text_setting(rect, style, centered);
+        let size = setting.size;
+        self.stats.max_logical_font_px = self.stats.max_logical_font_px.max(size);
         self.stats.max_physical_font_px = self
             .stats
             .max_physical_font_px
-            .max(size_f * viewport.text_scale());
-        let padded = rect.inset(-size_f);
+            .max(size * self.stats.viewport.text_scale());
+        let padded = rect.inset(-size);
         if padded.x + padded.w < 0.
             || padded.y + padded.h < 0.
             || padded.x > 1920.
@@ -1626,248 +1632,38 @@ impl Renderer {
         {
             return;
         }
-        let origin = [rect.x, rect.y];
-        let key = self.text_key(text, rect, style, centered, size_f);
-        if self.text_runs.contains_key(&key) {
-            self.submit_text(key, origin, color);
-            return;
-        }
-        let rect = Rect::new(0., 0., rect.w, rect.h);
-        // Preserve the view's optical-font choice even if quantization crosses
-        // the 32px threshold. The choice is also part of the run cache key.
-        let font_id = style.weight + if style.size >= 32. { 1000 } else { 0 };
-        let cjk_id = if style.weight >= 500 { 2500 } else { 2400 };
-        let hangul_id = cjk_id + 1000;
-        let hebrew_id = cjk_id + 2000;
-        if !self.ensure_font(font_id) {
-            self.stats.glyph_failures += text.chars().count();
-            return;
-        }
-        let (mut needs_cjk, mut needs_hangul, mut needs_hebrew) = (false, false, false);
-        for c in text.chars() {
-            if !c.is_ascii_control() && self.fonts[&font_id].lookup_glyph_index(c) == 0 {
-                if is_hangul(c) {
-                    needs_hangul = true;
-                } else if is_hebrew(c) {
-                    needs_hebrew = true;
-                } else {
-                    needs_cjk = true;
-                }
-            }
-        }
-        // Each fallback loads only when a run needs it, so Korean or Hebrew
-        // text never pulls in the larger Chinese font and vice versa.
-        let cjk_ready = needs_cjk && self.ensure_font(cjk_id);
-        let hangul_ready = needs_hangul && self.ensure_font(hangul_id);
-        let hebrew_ready = needs_hebrew && self.ensure_font(hebrew_id);
-        let fonts = &self.fonts;
-        let choose_font = |c: char| {
-            if fonts[&font_id].lookup_glyph_index(c) != 0 {
-                font_id
-            } else if is_hangul(c) {
-                if hangul_ready { hangul_id } else { font_id }
-            } else if is_hebrew(c) {
-                if hebrew_ready { hebrew_id } else { font_id }
-            } else if cjk_ready {
-                cjk_id
-            } else {
-                font_id
-            }
-        };
-        let font = &fonts[&font_id];
-        let line_height = size_f * style.line_height;
-        let baseline = font.horizontal_line_metrics(size_f).map_or(size_f, |m| {
-            (line_height - m.ascent + m.descent) / 2. + m.ascent
-        });
-        let tracking = style.tracking * size_f;
-        let advance = |c| {
-            if c == '\n' {
-                0.
-            } else {
-                fonts[&choose_font(c)].metrics(c, size_f).advance_width + tracking
-            }
-        };
-        let mut lines: Vec<String> = Vec::new();
-        let mut line = String::new();
-        let mut width = 0.;
-        // Word wrapping, with character fallback for a title wider than the tile.
-        for word in text.split_inclusive(char::is_whitespace) {
-            let word_width: f32 = word.chars().map(advance).sum();
-            if width > 0. && width + word_width > rect.w {
-                lines.push(line.trim_end().into());
-                line.clear();
-                width = 0.;
-            }
-            for c in word.chars() {
-                if c == '\n' {
-                    lines.push(line.trim_end().into());
-                    line.clear();
-                    width = 0.;
-                    continue;
-                }
-                let w = advance(c);
-                if width > 0. && width + w > rect.w {
-                    lines.push(line.trim_end().into());
-                    line.clear();
-                    width = 0.;
-                }
-                line.push(c);
-                width += w;
-            }
-        }
-        if !line.is_empty() {
-            lines.push(line.trim_end().into());
-        }
-        // Hebrew wraps in logical order, then each line is drawn in visual
-        // order. Alignment follows the layout (see Scene::mirror), not the text.
-        if is_rtl(text) {
-            for line in &mut lines {
-                *line = visual_line(line);
-            }
-        }
-        let mut placed = Vec::new();
-        for (index, line) in lines.iter().enumerate() {
-            let top = rect.y + index as f32 * line_height;
-            if index > 0 && top + line_height > rect.y + rect.h + 1. {
-                break;
-            }
-            let mut previous = None;
-            let width: f32 = line
-                .chars()
-                .map(|c| {
-                    let kern = previous
-                        .and_then(|p| font.horizontal_kern(p, c, size_f))
-                        .unwrap_or(0.);
-                    previous = Some(c);
-                    advance(c) + kern
-                })
-                .sum();
-            let mut x = rect.x
-                + if style.align_right {
-                    rect.w - width
-                } else if centered {
-                    (rect.w - width) / 2.
-                } else {
-                    0.
-                };
-            let mut previous = None;
-            for c in line.chars() {
-                if let Some(previous) = previous {
-                    x += font.horizontal_kern(previous, c, size_f).unwrap_or(0.);
-                }
-                let selected = choose_font(c);
-                let baseline = if selected == font_id {
-                    baseline
-                } else {
-                    fonts[&selected]
-                        .horizontal_line_metrics(size_f)
-                        .map_or(baseline, |m| {
-                            (line_height - m.ascent + m.descent) / 2. + m.ascent
-                        })
-                };
-                placed.push((c, x, top + baseline, selected));
-                x += advance(c);
-                previous = Some(c);
-            }
-        }
-        let mut vertices = Vec::new();
-        let mut missing_glyphs = 0;
-        let mut failures = 0;
-        let multisampled = self.stats.multisample_samples > 1;
-        for (c, x, baseline, selected) in placed {
-            if self.fonts[&selected].lookup_glyph_index(c) == 0 && !c.is_whitespace() {
-                missing_glyphs += 1;
-            }
-            match self.glyph(c, selected) {
-                Ok(geometry) => {
-                    for triangle in geometry.chunks_exact(3) {
-                        // True sample coverage needs only the original fill.
-                        // Exclude the boundary fringe, not just its alpha.
-                        if multisampled && triangle.iter().any(|vertex| vertex.coverage < 1.) {
-                            continue;
-                        }
-                        for vertex in triangle {
-                            vertices.extend_from_slice(&[
-                                vertex.position.x * size_f,
-                                vertex.position.y * size_f,
-                                if multisampled { 0. } else { vertex.offset[0] },
-                                if multisampled { 0. } else { vertex.offset[1] },
-                                x,
-                                baseline,
-                                0.,
-                                0.,
-                                vertex.coverage,
-                            ]);
-                        }
-                    }
-                }
-                Err(error) => {
-                    eprintln!("Luma glyph {c:?}: {error}");
-                    failures += 1;
-                }
-            }
-        }
-        let x_extent = vertices
-            .chunks_exact(9)
-            .fold(None::<[f32; 3]>, |extent, vertex| {
-                let x = vertex[0] + vertex[4];
-                let offset = vertex[2].abs();
-                Some(match extent {
-                    Some([left, right, max_offset]) => {
-                        [x.min(left), x.max(right), offset.max(max_offset)]
-                    }
-                    None => [x, x, offset],
-                })
-            });
-        let mesh = if vertices.is_empty() {
-            None
-        } else {
-            match vector::Mesh::upload(1., 1., &vertices) {
-                Ok(mesh) => Some(mesh),
-                Err(error) => {
-                    eprintln!("Luma text: {error}");
-                    failures += 1;
-                    None
-                }
-            }
-        };
-        self.text_runs.insert(
-            key.clone(),
-            TextRun {
-                x_extent,
-                mesh,
-                missing_glyphs,
-                failures,
-                frame: self.frame,
-            },
-        );
-        self.submit_text(key, origin, color);
-    }
-
-    fn submit_text(&mut self, key: TextKey, origin: [f32; 2], tint: Color) {
-        let run = self.text_runs.get_mut(&key).unwrap();
-        run.frame = self.frame;
-        self.stats.missing_glyphs += run.missing_glyphs;
+        let key = setting.key(text);
+        let run = self.text.prepare(key, text, &setting, self.frame);
+        self.stats.missing_glyphs += run.missing;
         self.stats.glyph_failures += run.failures;
-        if let Some(mesh) = &run.mesh {
-            self.stats.text_triangles += mesh.vertices as usize / 3;
-            self.batches.push(Batch {
-                perspective: self.perspective,
-                kind: BatchKind::Text { key, origin, tint },
-                clip: self.clip,
-                fade: self.fade,
-            });
+        if run.meshes.is_empty() {
+            return;
         }
+        let indices: i32 = run.meshes.iter().map(|mesh| mesh.indices).sum();
+        self.stats.text_triangles += indices as usize / 3;
+        let program = self.text_program(setting.soft);
+        self.batches.push(Batch {
+            perspective: self.perspective,
+            kind: BatchKind::Text {
+                run: key,
+                size,
+                origin: [rect.x, rect.y],
+                tint,
+                program,
+            },
+            clip: self.clip,
+            fade: self.fade,
+        });
     }
 
-    fn image(&mut self, path: &str, rect: Rect, radius: f32, contain: bool, tint: Color) {
+    fn image(&mut self, path: &SmallStr, rect: Rect, radius: f32, contain: bool, tint: Color) {
         self.folded_image(path, rect, radius, contain, tint, &[]);
     }
 
     fn folded_image(
         &mut self,
-        path: &str,
-        mut rect: Rect,
+        path: &SmallStr,
+        rect: Rect,
         radius: f32,
         contain: bool,
         tint: Color,
@@ -1878,33 +1674,44 @@ impl Renderer {
             return;
         }
         let frame = self.frame;
-        if !self.textures.contains_key(path) {
+        if !self.textures.contains_key(path.as_str()) {
             let started = Instant::now();
-            let decoded = match crate::preload::take(path) {
-                Some(Some(image)) => Ok(image),
-                Some(None) | None => image::open(path).map(image::DynamicImage::into_rgba8),
-            };
-            let image = match decoded {
-                Ok(image) => Some(texture(image.width(), image.height(), image.as_raw())),
-                Err(error) => {
-                    eprintln!("Artwork {path}: {error}");
-                    None
-                }
-            };
-            self.textures.insert(path.to_owned(), image);
+            let image = crate::preload::take(path)
+                .flatten()
+                .or_else(|| crate::preload::decode(path, crate::preload::Kind::Image));
+            if image.is_none() {
+                eprintln!("Artwork {path}: unreadable image");
+            }
+            self.insert_texture(path.clone(), image);
             self.stats.image_load_ms += started.elapsed().as_secs_f64() * 1000.;
         }
-        let Some(Some(texture)) = self.textures.get_mut(path) else {
+        let Some(Some(texture)) = self.textures.get_mut(path.as_str()) else {
             self.stats.missing_images += 1;
             return;
         };
         texture.frame = frame;
-        let id = texture.id;
+        let (id, size) = (texture.id, [texture.width, texture.height]);
         let opaque = texture.opaque && tint[3] >= 1.;
+        self.placed_image(id, size, opaque, rect, radius, contain, tint, scrims);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn placed_image(
+        &mut self,
+        id: GLuint,
+        size: [u32; 2],
+        opaque: bool,
+        mut rect: Rect,
+        radius: f32,
+        contain: bool,
+        tint: Color,
+        scrims: &[Scrim],
+    ) {
         if contain {
-            let scale = (rect.w / texture.width as f32).min(rect.h / texture.height as f32);
-            let w = texture.width as f32 * scale;
-            let h = texture.height as f32 * scale;
+            let [width, height] = size.map(|size| size as f32);
+            let scale = (rect.w / width).min(rect.h / height);
+            let w = width * scale;
+            let h = height * scale;
             rect = Rect::new(rect.x + (rect.w - w) / 2., rect.y + (rect.h - h) / 2., w, h);
         }
         if scrims.is_empty() {
@@ -1938,25 +1745,17 @@ impl Renderer {
         snap_rect(rect, self.stats.viewport.scale)
     }
 
-    fn vector_image(&mut self, path: &str, mut rect: Rect, contain: bool, tint: Color) {
+    fn vector_image(&mut self, path: &SmallStr, mut rect: Rect, contain: bool, tint: Color) {
         if rect.w <= 0. || rect.h <= 0. {
             return;
         }
         let scale = self.stats.viewport.scale;
         let started = Instant::now();
-        let loaded = !self.vectors.contains_key(path);
-        let mesh = self.vectors.entry(path.into()).or_insert_with(|| {
-            match vector::Mesh::load(Path::new(path)) {
-                Ok(mesh) => Some(mesh),
-                Err(error) => {
-                    eprintln!("{error}");
-                    None
-                }
-            }
-        });
-        if loaded {
+        if !self.vectors.contains_key(path.as_str()) {
+            self.load_vector(path.clone());
             self.stats.vector_load_ms += started.elapsed().as_secs_f64() * 1000.;
         }
+        let mesh = self.vectors.get(path.as_str()).and_then(Option::as_ref);
         let Some(mesh) = mesh else {
             self.stats.missing_images += 1;
             return;
@@ -1990,11 +1789,11 @@ impl Renderer {
         if clip.w <= 0. || clip.h <= 0. {
             return;
         }
-        self.stats.vector_triangles += mesh.vertices as usize / 3;
+        self.stats.vector_triangles += mesh.indices as usize / 3;
         self.batches.push(Batch {
             perspective: self.perspective,
             kind: BatchKind::Vector {
-                path: path.into(),
+                path: path.clone(),
                 rect,
                 tint,
             },
@@ -2010,34 +1809,40 @@ impl Renderer {
     }
 
     /// Upload decoded card artwork when it arrives, or on first draw if input got there first.
-    pub fn prepare_app_image(&mut self, image: &crate::app_artwork::Artwork) {
-        if !self.textures.contains_key(&image.key) {
-            let mut icon = texture(
-                image.pixels.width(),
-                image.pixels.height(),
-                image.pixels.as_raw(),
-            );
-            icon.frame = self.frame;
-            self.textures.insert(image.key.clone(), Some(icon));
+    pub fn prepare_app_image(&mut self, image: &Arc<crate::app_artwork::Artwork>) {
+        if let Some(icon) = self.icons.get_mut(image.key.as_str())
+            && icon.owner.as_ptr() == Arc::as_ptr(image)
+        {
+            return;
+        }
+        // The same widget picture can arrive again under its old key.
+        if let Some(pixels) = image.pixels.take() {
+            let pixels = crate::pixels::Pixels::from(pixels);
+            let icon = Icon {
+                texture: texture(pixels.width, pixels.height, pixels.bytes(), pixels.opaque),
+                owner: Arc::downgrade(image),
+            };
+            self.icons.insert(image.key.as_str().into(), icon);
         }
     }
 
     fn app_image(
         &mut self,
-        image: &crate::app_artwork::Artwork,
+        image: &Arc<crate::app_artwork::Artwork>,
         rect: Rect,
         radius: f32,
         tint: Color,
     ) {
         self.prepare_app_image(image);
-        if image.key.starts_with("widget-image:") {
-            self.image(&image.key, rect, radius, true, tint);
-            return;
-        }
-        let Some(Some(texture)) = self.textures.get_mut(&image.key) else {
+        let Some(Icon { texture, .. }) = self.icons.get(image.key.as_str()) else {
             return;
         };
-        texture.frame = self.frame;
+        if image.key.starts_with("widget-image:") {
+            let (id, size) = (texture.id, [texture.width, texture.height]);
+            let opaque = texture.opaque && tint[3] >= 1.;
+            self.placed_image(id, size, opaque, rect, radius, true, tint, &[]);
+            return;
+        }
         let scale =
             (rect.w * 0.68 / texture.width as f32).min(rect.h * 0.68 / texture.height as f32);
         let w = texture.width as f32 * scale;
@@ -2116,40 +1921,32 @@ impl Renderer {
     /// Wallpaper-only sampling avoids framebuffer feedback and works with partial redraw on GLES2.
     fn glass_backdrop(&mut self, path: &str) -> GLuint {
         let started = Instant::now();
-        let key = format!("glass:{path}");
-        let loaded = !self.textures.contains_key(&key);
-        let mut precomputed = false;
-        let mut generated = false;
-        let entry = self.textures.entry(key).or_insert_with(|| {
+        let key =
+            SmallStr::from(crate::glass_backdrop::sidecar_path(Path::new(path)).to_string_lossy());
+        if !self.textures.contains_key(key.as_str()) {
             // Shipped assets and new uploads prepare this off the SDL thread. Keep the
             // exact legacy path for older uploads, missing/corrupt sidecars and A/B checks.
             let prepared = (std::env::var("LUMA_GLASS_PRECOMPUTED").as_deref() != Ok("0"))
-                .then(|| {
-                    let sidecar = crate::glass_backdrop::sidecar_path(Path::new(path));
-                    match crate::preload::take(&sidecar.to_string_lossy()) {
-                        Some(image) => image,
-                        None => crate::glass_backdrop::load(&sidecar).ok(),
-                    }
+                .then(|| match crate::preload::take(&key) {
+                    Some(image) => image,
+                    None => crate::preload::decode(&key, crate::preload::Kind::GlassAtlas),
                 })
                 .flatten();
-            precomputed = prepared.is_some();
+            self.stats.glass_precomputed_loads += usize::from(prepared.is_some());
             let atlas = prepared.or_else(|| {
                 let image = image::open(path).ok()?;
-                generated = true;
-                Some(crate::glass_backdrop::prepare(image))
-            })?;
-            Some(texture(atlas.width(), atlas.height(), atlas.as_raw()))
-        });
-        if loaded {
+                self.stats.glass_runtime_prepares += 1;
+                Some(crate::glass_backdrop::prepare(image).into())
+            });
+            self.insert_texture(key.clone(), atlas);
             self.stats.glass_prepare_ms += started.elapsed().as_secs_f64() * 1000.;
-            self.stats.glass_precomputed_loads += usize::from(precomputed);
-            self.stats.glass_runtime_prepares += usize::from(generated);
         }
-        if let Some(texture) = entry {
-            texture.frame = self.frame;
-            texture.id
-        } else {
-            self.white.id
+        match self.textures.get_mut(key.as_str()) {
+            Some(Some(texture)) => {
+                texture.frame = self.frame;
+                texture.id
+            }
+            _ => self.white.id,
         }
     }
 
@@ -2421,12 +2218,14 @@ impl Renderer {
                 gl::BindVertexArray(self.vao);
             }
             gl::BindBuffer(gl::ARRAY_BUFFER, self.buffer);
+            let vertices = bytes_of(&self.vertices);
             gl::BufferData(
                 gl::ARRAY_BUFFER,
-                (self.vertices.len() * size_of::<f32>()) as isize,
-                self.vertices.as_ptr().cast(),
+                vertices.len() as isize,
+                vertices.as_ptr().cast(),
                 gl::DYNAMIC_DRAW,
             );
+            self.index_quads();
             let size = Size::new(width, height);
             if self.paint_size != Some(size) {
                 let aa = 1. / scale.max(0.01);
@@ -2473,11 +2272,13 @@ impl Renderer {
             let mut bound_texture = 0;
             // u_app of the paint program (it keeps its value across program switches).
             let mut app_uniform: Option<bool> = None;
-            let mut perspective = None;
+            let meshes = [self.vector_program]
+                .into_iter()
+                .chain(self.text_programs.into_iter().flatten());
             for batch in &self.batches {
-                if perspective != Some(batch.perspective) {
+                if self.applied_perspective != Some(batch.perspective) {
                     let [x, y, k] = batch.perspective;
-                    for program in [self.program, self.vector_program, self.text_program] {
+                    for program in meshes.clone().chain([self.program]) {
                         gl::UseProgram(program);
                         gl::Uniform3f(
                             uniform_location(program, c"u_perspective".as_ptr()),
@@ -2486,15 +2287,15 @@ impl Renderer {
                             k,
                         );
                     }
-                    perspective = Some(batch.perspective);
+                    self.applied_perspective = Some(batch.perspective);
                     paint_bound = false;
                     mesh_state.program = 0;
                 }
-                if self.applied_fade != batch.fade {
+                if self.applied_fade != Some(batch.fade) {
                     // The same cheap alpha mask applies to shapes, textures,
                     // icons and text; the unmasked wallpaper remains beneath.
                     let fade = batch.fade.unwrap_or([0., 0., 0., 0.]);
-                    for program in [self.program, self.vector_program, self.text_program] {
+                    for program in meshes.clone().chain([self.program]) {
                         gl::UseProgram(program);
                         gl::Uniform4f(
                             uniform_location(program, c"u_edge_fade".as_ptr()),
@@ -2504,7 +2305,7 @@ impl Renderer {
                             fade[3],
                         );
                     }
-                    self.applied_fade = batch.fade;
+                    self.applied_fade = Some(batch.fade);
                     paint_bound = false;
                     mesh_state.program = 0;
                 }
@@ -2525,6 +2326,7 @@ impl Renderer {
                         texture,
                         start,
                         count,
+                        traits,
                         backdrop,
                         opaque,
                         interior,
@@ -2550,7 +2352,7 @@ impl Renderer {
                             })
                             .map_or(self.program, |programs| {
                                 let selected = programs.select(
-                                    &self.vertices[start * 14..(start + count) * 14],
+                                    *traits,
                                     *interior,
                                     backdrop.is_some(),
                                     self.program,
@@ -2587,8 +2389,7 @@ impl Renderer {
                         }
                         if !paint_bound {
                             mesh_state.program = 0;
-                            gl::BindBuffer(gl::ARRAY_BUFFER, self.buffer);
-                            bind_paint_attributes();
+                            bind_paint(self.buffer, self.quad_indices);
                             paint_bound = true;
                         }
                         if bound_texture != *texture {
@@ -2614,7 +2415,12 @@ impl Renderer {
                                 );
                             }
                         }
-                        gl::DrawArrays(gl::TRIANGLES, *start as i32, *count as i32);
+                        gl::DrawElements(
+                            gl::TRIANGLES,
+                            *count as i32 * 6,
+                            gl::UNSIGNED_SHORT,
+                            (*start * 6 * size_of::<u16>()) as *const _,
+                        );
                     }
                     BatchKind::Vector { .. } | BatchKind::Text { .. } if !blending => {
                         gl::Enable(gl::BLEND);
@@ -2625,7 +2431,8 @@ impl Renderer {
                 match &batch.kind {
                     BatchKind::Paint { .. } => {}
                     BatchKind::Vector { path, rect, tint } => {
-                        let Some(mesh) = self.vectors.get(path).and_then(Option::as_ref) else {
+                        let Some(mesh) = self.vectors.get(path.as_str()).and_then(Option::as_ref)
+                        else {
                             continue;
                         };
                         self.draw_mesh(
@@ -2634,24 +2441,32 @@ impl Renderer {
                             mesh,
                             [rect.w / mesh.width, rect.h / mesh.height, rect.x, rect.y],
                             *tint,
-                            0.,
+                            None,
                         );
                         paint_bound = false;
                     }
-                    BatchKind::Text { key, origin, tint } => {
-                        let Some(mesh) = self.text_runs.get(key).and_then(|run| run.mesh.as_ref())
-                        else {
+                    BatchKind::Text {
+                        run,
+                        size,
+                        origin,
+                        tint,
+                        program,
+                    } => {
+                        let Some(run) = self.text.run(*run).filter(|_| *program != 0) else {
                             continue;
                         };
-                        let size = f32::from_bits(key.layout[0]) * vh as f32 / 1080.;
-                        self.draw_mesh(
-                            &mut mesh_state,
-                            self.text_program,
-                            mesh,
-                            [1., 1., origin[0], origin[1]],
-                            *tint,
-                            embolden(size, self.text_embolden),
-                        );
+                        let soft = self.text_programs[1] == Some(*program);
+                        let size = size * vh as f32 / 1080.;
+                        for mesh in &run.meshes {
+                            self.draw_mesh(
+                                &mut mesh_state,
+                                *program,
+                                mesh,
+                                [1., 1., origin[0], origin[1]],
+                                *tint,
+                                soft.then(|| embolden(size, self.text_embolden)),
+                            );
+                        }
                         paint_bound = false;
                     }
                 }
@@ -2664,39 +2479,76 @@ impl Renderer {
             }
             gl::Disable(gl::SCISSOR_TEST);
         }
+        self.icons.retain(|_, icon| icon.owner.strong_count() > 0);
         // Keep the current scene, evict old full-resolution wallpapers before memory grows.
-        let mut bytes: usize = self
-            .textures
-            .values()
-            .flatten()
-            .map(|t| t.width as usize * t.height as usize * 4)
-            .sum();
-        if bytes > TEXTURE_BUDGET {
-            let mut old: Vec<_> = self
+        if self.texture_bytes > TEXTURE_BUDGET {
+            let ages = self
                 .textures
                 .iter()
-                .filter_map(|(path, t)| {
-                    t.as_ref()
-                        .filter(|t| t.frame != self.frame)
-                        .map(|t| (path.clone(), t.frame))
-                })
-                .collect();
-            old.sort_by_key(|(_, frame)| *frame);
-            for (path, _) in old {
-                if bytes <= TEXTURE_BUDGET {
+                .filter_map(|(path, texture)| Some((texture.as_ref()?.frame, path.clone())));
+            for path in oldest(ages, self.frame) {
+                if self.texture_bytes <= TEXTURE_BUDGET {
                     break;
                 }
-                if let Some(Some(t)) = self.textures.remove(&path) {
-                    bytes -= t.width as usize * t.height as usize * 4;
+                if let Some(Some(texture)) = self.textures.remove(path.as_str()) {
+                    self.texture_bytes -= texture.bytes();
                 }
             }
         }
-        self.trim_text_geometry();
+        self.text.trim(self.frame);
+        let text = self.text.size();
+        self.stats.cached_glyphs = text.glyphs;
+        self.stats.glyph_geometry_bytes = text.glyph_bytes;
+        self.stats.cached_text_runs = text.runs;
+        self.stats.text_geometry_bytes = text.run_bytes;
+        self.stats.glyph_tessellations = std::mem::take(&mut self.text.outlined);
+        self.stats.glyph_ms = std::mem::take(&mut self.text.outline_ms);
         self.stats.vector_meshes = self.vectors.values().flatten().count();
-        self.stats.vector_bytes = self.vectors.values().flatten().map(|mesh| mesh.bytes).sum();
-        self.stats.artwork_bytes = bytes + self.stats.vector_bytes;
+        self.stats.vector_bytes = self.vector_bytes;
+        let icons: usize = self.icons.values().map(|icon| icon.texture.bytes()).sum();
+        self.stats.artwork_bytes = self.texture_bytes + icons + self.vector_bytes;
         self.stats.draw_calls = self.batches.len();
         self.stats.cpu_submission_ms = started.elapsed().as_secs_f64() * 1000.;
+    }
+
+    /// Gives up everything the last `prepare` did not use and that can be loaded again. Artwork
+    /// of installed apps stays: only the GPU has it.
+    pub fn release(&mut self) {
+        let frame = self.frame;
+        self.text.release(frame);
+        self.textures.retain(|_, texture| {
+            texture
+                .as_ref()
+                .is_none_or(|texture| texture.frame == frame)
+        });
+        self.textures.shrink_to_fit();
+        self.texture_bytes = self.textures.values().flatten().map(Texture::bytes).sum();
+        self.vertices = Vec::new();
+        self.batches = Vec::new();
+    }
+
+    /// Extends the shared index buffer to this frame's quads: 0 1 2, 2 1 3 for each.
+    fn index_quads(&mut self) {
+        let needed = self.quads();
+        if needed <= self.indexed_quads {
+            return;
+        }
+        let quads = needed.next_power_of_two().clamp(256, MAX_QUADS);
+        let indices: Vec<u16> = (0..quads as u16)
+            .flat_map(|quad| [0, 1, 2, 2, 1, 3].map(|corner| quad * 4 + corner))
+            .collect();
+        let bytes = bytes_of(&indices);
+        // Bound as an array: the element binding belongs to whichever vertex array is active.
+        unsafe {
+            gl::BindBuffer(gl::ARRAY_BUFFER, self.quad_indices);
+            gl::BufferData(
+                gl::ARRAY_BUFFER,
+                bytes.len() as isize,
+                bytes.as_ptr().cast(),
+                gl::STATIC_DRAW,
+            );
+        }
+        self.indexed_quads = quads;
     }
 
     fn draw_mesh(
@@ -2706,7 +2558,7 @@ impl Renderer {
         mesh: &vector::Mesh,
         transform: [f32; 4],
         tint: Color,
-        embolden: f32,
+        embolden: Option<f32>,
     ) {
         let viewport = self.stats.viewport;
         let scale = [
@@ -2718,21 +2570,6 @@ impl Renderer {
                 gl::UseProgram(program);
                 state.program = program;
             }
-            if program == self.text_program {
-                let fringe = if self.stats.multisample_samples > 1 {
-                    0.
-                } else {
-                    0.5
-                };
-                if state.fringe != Some(fringe) {
-                    gl::Uniform1f(uniform_location(program, c"u_fringe".as_ptr()), fringe);
-                    state.fringe = Some(fringe);
-                }
-                if state.embolden != Some(embolden) {
-                    gl::Uniform1f(uniform_location(program, c"u_embolden".as_ptr()), embolden);
-                    state.embolden = Some(embolden);
-                }
-            }
             if mesh.vertex_array != 0 {
                 if state.vertex_array != Some(mesh.vertex_array) {
                     gl::BindVertexArray(mesh.vertex_array);
@@ -2743,53 +2580,46 @@ impl Renderer {
                     gl::BindVertexArray(self.vao);
                     state.vertex_array = None;
                 }
-                vector::bind_attributes(mesh.buffer);
+                mesh.bind();
             }
+            let [x, y, z, w] = transform;
             gl::Uniform4f(
                 uniform_location(program, c"u_transform".as_ptr()),
-                transform[0],
-                transform[1],
-                transform[2],
-                transform[3],
+                x,
+                y,
+                z,
+                w,
             );
-            let known = if program == self.text_program {
-                &mut state.text_scale
+            let known = if program == self.vector_program {
+                &mut state.vector
             } else {
-                &mut state.vector_scale
+                &mut state.text
             };
-            if *known != Some(scale) {
+            if known.scale != Some(scale) {
                 gl::Uniform2f(
                     uniform_location(program, c"u_pixel_scale".as_ptr()),
                     scale[0],
                     scale[1],
                 );
-                *known = Some(scale);
+                known.scale = Some(scale);
             }
-            let previous_tint = if program == self.text_program {
-                &mut state.text_tint
-            } else {
-                &mut state.vector_tint
-            };
-            if *previous_tint != Some(tint) {
-                gl::Uniform4f(
-                    uniform_location(program, c"u_tint".as_ptr()),
-                    tint[0],
-                    tint[1],
-                    tint[2],
-                    tint[3],
-                );
-                *previous_tint = Some(tint);
+            if known.tint != Some(tint) {
+                let [r, g, b, a] = tint;
+                gl::Uniform4f(uniform_location(program, c"u_tint".as_ptr()), r, g, b, a);
+                known.tint = Some(tint);
             }
-            if mesh.index_buffer == 0 {
-                gl::DrawArrays(gl::TRIANGLES, 0, mesh.vertices);
-            } else {
-                gl::DrawElements(
-                    gl::TRIANGLES,
-                    mesh.vertices,
-                    gl::UNSIGNED_SHORT,
-                    std::ptr::null(),
-                );
+            if let Some(embolden) = embolden
+                && known.embolden != Some(embolden)
+            {
+                gl::Uniform1f(uniform_location(program, c"u_embolden".as_ptr()), embolden);
+                known.embolden = Some(embolden);
             }
+            gl::DrawElements(
+                gl::TRIANGLES,
+                mesh.indices,
+                gl::UNSIGNED_SHORT,
+                std::ptr::null(),
+            );
         }
     }
 
@@ -2863,7 +2693,7 @@ impl Renderer {
                 size.width, size.height, self.info.max_texture_size, self.info.max_viewport
             ));
         }
-        let image = texture(size.width, size.height, &[]);
+        let image = texture(size.width, size.height, &[], false);
         let mut framebuffer = 0;
         unsafe {
             gl::GenFramebuffers(1, &mut framebuffer);
@@ -2963,7 +2793,12 @@ impl Renderer {
         self.stats = stats;
         let mut differing = 0;
         let mut largest = 0;
-        for (a, b) in window.chunks_exact(4).zip(full.chunks_exact(4)) {
+        for (a, b) in window
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(full.as_chunks::<4>().0)
+        {
             let difference = (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap_or(0);
             largest = largest.max(difference);
             differing += usize::from(difference > 16);
@@ -2980,58 +2815,6 @@ impl Renderer {
     }
 }
 
-// Noto Sans SC (font-cjk) has no Hangul syllables; these go to font-kr instead.
-// Keep in sync with is_hangul() in tools/font-weights.py, which builds font-kr.
-fn is_hangul(c: char) -> bool {
-    matches!(
-        c,
-        '\u{1100}'..='\u{11FF}'
-            | '\u{3130}'..='\u{318F}'
-            | '\u{A960}'..='\u{A97F}'
-            | '\u{AC00}'..='\u{D7A3}'
-            | '\u{D7B0}'..='\u{D7FF}'
-    )
-}
-
-fn load_font(directory: &Path, id: u16) -> Result<Font, String> {
-    let name = if id >= 4000 {
-        format!("font-he-{}.ttf", id - 4000)
-    } else if id >= 3000 {
-        format!("font-kr-{}.ttf.zst", id - 3000)
-    } else if id >= 2000 {
-        format!("font-cjk-{}.ttf.zst", id - 2000)
-    } else if id >= 1000 {
-        format!("font-display-{}.ttf", id - 1000)
-    } else {
-        format!("font-{id}.ttf")
-    };
-    let path = directory.join(&name);
-    let started = Instant::now();
-    let bytes = std::fs::read(&path)
-        .map_err(|e| format!("Font {}: {e}. Regenerate native assets.", path.display()))?;
-    let bytes = if name.ends_with(".zst") {
-        let size = zstd_safe::get_frame_content_size(&bytes)
-            .ok()
-            .flatten()
-            .filter(|n| (1..=16 * 1024 * 1024).contains(n))
-            .ok_or_else(|| format!("Invalid font size: {name}"))?;
-        let mut face = Vec::with_capacity(size as usize);
-        zstd_safe::decompress(&mut face, &bytes)
-            .map_err(|e| format!("Font {name}: {}", zstd_safe::get_error_name(e)))?;
-        face
-    } else {
-        bytes
-    };
-    let font = Font::from_bytes(bytes).map_err(|e| format!("Font {}: {e}", path.display()))?;
-    if cfg!(feature = "webos") {
-        eprintln!(
-            "Luma font: {name} loaded in {} ms",
-            started.elapsed().as_millis()
-        );
-    }
-    Ok(font)
-}
-
 impl Drop for Renderer {
     fn drop(&mut self) {
         unsafe {
@@ -3043,9 +2826,12 @@ impl Drop for Renderer {
                 gl::DeleteProgram(self.glass_bake_program);
             }
             gl::DeleteBuffers(1, &self.buffer);
+            gl::DeleteBuffers(1, &self.quad_indices);
             gl::DeleteProgram(self.program);
             gl::DeleteProgram(self.vector_program);
-            gl::DeleteProgram(self.text_program);
+            for program in self.text_programs.into_iter().flatten() {
+                gl::DeleteProgram(program);
+            }
             if self.vao != 0 {
                 gl::DeleteVertexArrays(1, &self.vao);
             }
@@ -3096,8 +2882,10 @@ fn shadow_mask(quad: Rect, radius: f32, blur: f32, scale: f32, width: u32, heigh
     pixels
 }
 
-fn texture(width: u32, height: u32, pixels: &[u8]) -> Texture {
-    upload_texture(width, height, pixels, false)
+fn texture(width: u32, height: u32, pixels: &[u8], opaque: bool) -> Texture {
+    let mut texture = upload_texture(width, height, pixels, false);
+    texture.opaque = opaque;
+    texture
 }
 
 fn upload_texture(width: u32, height: u32, pixels: &[u8], coverage: bool) -> Texture {
@@ -3141,9 +2929,7 @@ fn upload_texture(width: u32, height: u32, pixels: &[u8], coverage: bool) -> Tex
         width,
         height,
         frame: 0,
-        opaque: !coverage
-            && !pixels.is_empty()
-            && pixels.chunks_exact(4).all(|texel| texel[3] == 255),
+        opaque: false,
     }
 }
 
@@ -3178,6 +2964,17 @@ fn compile(kind: GLenum, source: &str) -> Result<GLuint, String> {
         }
         Ok(shader)
     }
+}
+
+/// The text program, with or without an antialiasing fringe (see text.vert).
+fn link_text(prefixes: &[String; 2], soft: bool) -> Result<GLuint, String> {
+    let [vertex, fragment] = prefixes;
+    let fringe = if soft { "#define FRINGE\n" } else { "" };
+    link(
+        &[vertex, fringe, include_str!("shaders/text.vert")].concat(),
+        &[fragment, fringe, include_str!("shaders/text.frag")].concat(),
+        &[c"a_glyph", c"a_edge"],
+    )
 }
 
 /// Where linked program binaries are kept between launches (webOS only): compiling the
@@ -3366,13 +3163,8 @@ mod paint_program_tests {
         }
     }
 
-    /// Six paint vertices with `color`, corner radius and border (see quad_part).
-    fn quad(color: Color, radius: f32, border: f32) -> Vec<f32> {
-        let vertex = [
-            0., 0., 0., 0., color[0], color[1], color[2], color[3], 0., 0., 50., 30., radius,
-            border,
-        ];
-        vertex.repeat(6)
+    fn quad(color: Color, radius: f32, border: f32) -> Traits {
+        Traits::of(radius, border, &[color; 2])
     }
 
     #[test]
@@ -3391,28 +3183,21 @@ mod paint_program_tests {
         };
         let faded = [1., 1., 1., 0.4];
         // A translucent interior needs no edge distance: texture times colour.
-        assert_eq!(programs.select(&quad(faded, 12., 0.), true, false, 9), 2);
-        assert_eq!(programs.select(&quad([1.; 4], 12., 0.), true, false, 9), 1);
-        assert_eq!(programs.select(&quad(faded, 12., 0.), true, true, 9), 4);
+        assert_eq!(programs.select(quad(faded, 12., 0.), true, false, 9), 2);
+        assert_eq!(programs.select(quad([1.; 4], 12., 0.), true, false, 9), 1);
+        assert_eq!(programs.select(quad(faded, 12., 0.), true, true, 9), 4);
         // Its rounded edge keeps the coverage, now also for app artwork.
-        assert_eq!(programs.select(&quad(faded, 12., 0.), false, false, 9), 3);
-        assert_eq!(programs.select(&quad(faded, 12., 0.), false, true, 9), 5);
+        assert_eq!(programs.select(quad(faded, 12., 0.), false, false, 9), 3);
+        assert_eq!(programs.select(quad(faded, 12., 0.), false, true, 9), 5);
         // Glass (border -1000) and its merged baked core (-2000) take the glass program
         // (render() keeps the general one without a bake); a lone core its own program.
-        assert_eq!(
-            programs.select(&quad(faded, 12., -1000.), false, true, 9),
-            7
-        );
-        let mut merged = quad(faded, 12., -1000.);
-        merged.extend(quad(faded, 12., -2000.));
-        assert_eq!(programs.select(&merged, false, false, 9), 7);
-        assert_eq!(
-            programs.select(&quad(faded, 12., -1000.), true, false, 9),
-            6
-        );
+        assert_eq!(programs.select(quad(faded, 12., -1000.), false, true, 9), 7);
+        let merged = Traits(quad(faded, 12., -1000.).0 & quad(faded, 12., -2000.).0);
+        assert_eq!(programs.select(merged, false, false, 9), 7);
+        assert_eq!(programs.select(quad(faded, 12., -1000.), true, false, 9), 6);
         // Shadow coverage and folded wallpapers use the corresponding paint formulas.
-        assert_eq!(programs.select(&quad(faded, 12., -8.), false, false, 9), 12);
-        assert_eq!(programs.select(&quad(faded, -2., 0.), false, false, 9), 11);
+        assert_eq!(programs.select(quad(faded, 12., -8.), false, false, 9), 12);
+        assert_eq!(programs.select(quad(faded, -2., 0.), false, false, 9), 11);
         // Never delete GL programs without a context.
         std::mem::forget(programs);
     }

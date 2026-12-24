@@ -1,11 +1,13 @@
 //! Remote-first Liquid Glass surfaces in a logical 1920×1080 layout.
 use crate::{
+    fast_hash::{FastHasher, HashMap},
     i18n::Language,
     model::{
         App, BACKGROUNDS, HOME_GRID_CELLS, HOME_GRID_COLUMNS, HOME_GRID_ROWS, HomeWidget, Input,
         InputMode, WeatherIconStyle, WidgetPosition,
     },
     renderer::{Color, Draw, TextStyle, WHITE},
+    small_str::SmallStr,
     state::{
         APPS_COLUMNS, APPS_SECTION, CONTROL_CENTER_SECTION, Control, DRAWER_NAME_HEIGHT,
         DRAWER_NAME_TOP, HOME_DOCK_PADDING, HOME_DOCK_SLOTS, HOME_TILE_HEIGHT, HOME_TILE_PITCH,
@@ -15,10 +17,7 @@ use crate::{
     },
     weather::Unit,
 };
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-};
+use std::path::PathBuf;
 use time::OffsetDateTime;
 
 const MAIN_TOP: f32 = 108.8;
@@ -39,31 +38,50 @@ fn input_icon_width(name: &str, size: f32) -> f32 {
 pub struct Assets {
     pub root: PathBuf,
     pub version: String,
-    pub metrics: BTreeMap<String, crate::font_metrics::Advances>,
+    pub fonts: crate::font::Faces,
     pub artwork: crate::app_artwork::Service,
+    /// Full paths of the few hundred bundled files, so scenes only share them.
+    pub paths: std::cell::RefCell<HashMap<u64, SmallStr>>,
 }
 impl Assets {
     pub fn load(root: PathBuf, webos: bool) -> Result<Self, String> {
-        let load = |file: &str| {
-            std::fs::read(root.join(file))
-                .map_err(|e| format!("Native assets are missing: {e}. Run pnpm assets."))
-        };
-        // Generated artwork may outlive a binary rebuild; version the running app, not the assets.
-        let version = env!("CARGO_PKG_VERSION").to_owned();
-        let metrics =
-            serde_json::from_slice(&load("font-metrics.json")?).map_err(|e| e.to_string())?;
         Ok(Self {
+            fonts: crate::font::Faces::open(&root)?,
             root,
-            version,
-            metrics,
+            // Generated artwork may outlive a binary rebuild; version the running app.
+            version: env!("CARGO_PKG_VERSION").to_owned(),
             artwork: crate::app_artwork::Service::new(webos),
+            paths: Default::default(),
         })
     }
-    fn path(&self, path: impl AsRef<Path>) -> String {
-        self.root.join(path).to_string_lossy().into_owned()
+
+    /// The full path of a bundled file, whose name comes in three parts to save callers from
+    /// putting it together every frame.
+    pub(crate) fn file(&self, name: [&str; 3]) -> SmallStr {
+        let mut hasher = FastHasher::default();
+        name.iter().for_each(|part| hasher.text(part));
+        let key = std::hash::Hasher::finish(&hasher);
+        let is = |path: &str| {
+            let mut rest = Some(path);
+            for part in name.iter().rev() {
+                rest = rest.and_then(|rest| rest.strip_suffix(part));
+            }
+            rest.is_some()
+        };
+        let mut paths = self.paths.borrow_mut();
+        if let Some(path) = paths.get(&key).filter(|path| is(path)) {
+            return path.clone();
+        }
+        let path = SmallStr::from(self.root.join(name.concat()).to_string_lossy());
+        paths.insert(key, path.clone());
+        path
     }
 
-    fn background(&self, state: &State, id: &str) -> String {
+    fn path(&self, name: &str) -> SmallStr {
+        self.file([name, "", ""])
+    }
+
+    fn background(&self, state: &State, id: &str) -> SmallStr {
         if let Some(item) = state.wallpapers.iter().find(|item| item.id == id) {
             return if !state.preferences.wallpaper_gradient {
                 item.unshaded_image()
@@ -71,45 +89,24 @@ impl Assets {
                 item.subtle_image()
             } else {
                 item.image()
-            };
+            }
+            .into();
         }
         let id = if BACKGROUNDS.iter().any(|(known, _)| *known == id) {
             id
         } else {
             crate::model::DEFAULT_BACKGROUND
         };
-        let suffix = if state.preferences.wallpaper_gradient {
-            ""
+        let extension = if state.preferences.wallpaper_gradient {
+            ".jpg"
         } else {
-            "-plain"
+            "-plain.jpg"
         };
-        self.path(format!("wallpapers/{id}{suffix}.jpg"))
+        self.file(["wallpapers/", id, extension])
     }
 
     pub(crate) fn width(&self, value: &str, style: TextStyle) -> f32 {
-        let key = format!(
-            "{}{}",
-            if style.size >= 32. { "display-" } else { "" },
-            style.weight
-        );
-        let advances = self.metrics.get(&key);
-        let fallback = self.metrics.get(if style.weight >= 500 {
-            "fallback-500"
-        } else {
-            "fallback-400"
-        });
-        value
-            .chars()
-            .map(|c| {
-                (advances
-                    .and_then(|a| a.get(&c))
-                    .or_else(|| fallback.and_then(|a| a.get(&c)))
-                    .copied()
-                    .unwrap_or(if c == ' ' { 0.28 } else { 0.53 })
-                    + style.tracking)
-                    * style.size
-            })
-            .sum()
+        self.fonts.width(value, style)
     }
 
     fn fit_text(&self, value: &str, mut style: TextStyle, width: f32) -> TextStyle {
@@ -134,42 +131,35 @@ impl Assets {
         style: TextStyle,
         width: f32,
         min: f32,
-    ) -> (String, TextStyle) {
+    ) -> (SmallStr, TextStyle) {
         let mut style = self.fit_text(value, style, width);
         if style.size >= min {
             return (value.into(), style);
         }
         style.size = min;
-        let mut chars: Vec<char> = value.chars().collect();
-        let mut line = value.to_owned();
-        while !chars.is_empty() && self.width(&line, style) > width - 1. {
-            chars.pop();
-            line = format!("{}…", chars.iter().collect::<String>().trim_end());
+        let advance = |c: char| (self.fonts.advance(c, style.weight) + style.tracking) * style.size;
+        let available = width - 1.;
+        if value.chars().map(advance).sum::<f32>() <= available {
+            return (value.into(), style);
         }
-        (line, style)
+        // The longest start that fits with an ellipsis after it, without trailing space.
+        let ellipsis = advance('…');
+        let (mut used, mut end) = (0f32, 0);
+        for (index, c) in value.char_indices() {
+            used += advance(c);
+            if c.is_whitespace() {
+                continue;
+            }
+            if used + ellipsis > available {
+                break;
+            }
+            end = index + c.len_utf8();
+        }
+        (format!("{}…", &value[..end]).into(), style)
     }
 
     fn lines(&self, value: &str, style: TextStyle, width: f32) -> usize {
-        let key = format!(
-            "{}{}",
-            if style.size >= 32. { "display-" } else { "" },
-            style.weight
-        );
-        let advances = self.metrics.get(&key);
-        let fallback = self.metrics.get(if style.weight >= 500 {
-            "fallback-500"
-        } else {
-            "fallback-400"
-        });
-        let advance = |c: char| {
-            (advances
-                .and_then(|a| a.get(&c))
-                .or_else(|| fallback.and_then(|a| a.get(&c)))
-                .copied()
-                .unwrap_or(if c == ' ' { 0.28 } else { 0.53 })
-                + style.tracking)
-                * style.size
-        };
+        let advance = |c: char| (self.fonts.advance(c, style.weight) + style.tracking) * style.size;
         let mut lines = 1;
         let mut used = 0.;
         for word in value.split_inclusive(char::is_whitespace) {
@@ -260,7 +250,9 @@ impl Scene {
                 | Draw::AppImage(_, rect, ..) => flip(rect),
                 Draw::TintedImage(path, rect, ..) => {
                     flip(rect);
-                    *path = mirrored_icon(path);
+                    if let Some(mirrored) = mirrored_icon(path) {
+                        *path = mirrored;
+                    }
                 }
                 Draw::Text(_, rect, style, _, centered) => {
                     flip(rect);
@@ -291,7 +283,7 @@ impl Scene {
     }
     fn text(
         &mut self,
-        text: impl Into<String>,
+        text: impl Into<SmallStr>,
         rect: Rect,
         style: TextStyle,
         color: Color,
@@ -300,7 +292,7 @@ impl Scene {
         self.draw
             .push(Draw::Text(text.into(), rect, style, color, center));
     }
-    fn image(&mut self, path: String, rect: Rect, radius: f32, contain: bool) {
+    fn image(&mut self, path: SmallStr, rect: Rect, radius: f32, contain: bool) {
         self.draw.push(Draw::Image(path, rect, radius, contain));
     }
     fn icon(&mut self, assets: &Assets, name: &str, rect: Rect, color: Color) {
@@ -309,7 +301,7 @@ impl Scene {
         let width = input_icon_width(name, rect.w);
         let rect = Rect::new(rect.x + (rect.w - width) / 2., rect.y, width, rect.h);
         self.draw.push(Draw::TintedImage(
-            assets.path(format!("ui-icons/{name}.lvec")),
+            assets.file(["ui-icons/", name, ".lvec"]),
             rect,
             0.,
             true,
@@ -711,7 +703,7 @@ fn text(size: f32, weight: u16, tracking: f32) -> TextStyle {
 }
 
 /// Arrows and chevrons that point along the reading direction.
-fn mirrored_icon(path: &str) -> String {
+fn mirrored_icon(path: &str) -> Option<SmallStr> {
     for (from, to) in [
         ("ui-icons/right.lvec", "ui-icons/chevron-left.lvec"),
         ("ui-icons/chevron-left.lvec", "ui-icons/right.lvec"),
@@ -719,10 +711,10 @@ fn mirrored_icon(path: &str) -> String {
         ("ui-icons/left.lvec", "ui-icons/arrow.lvec"),
     ] {
         if let Some(prefix) = path.strip_suffix(from) {
-            return format!("{prefix}{to}");
+            return Some(format!("{prefix}{to}").into());
         }
     }
-    path.to_owned()
+    None
 }
 
 pub fn scene(state: &State, assets: &Assets, now: OffsetDateTime) -> Scene {
@@ -860,7 +852,7 @@ fn scene_ltr(state: &State, assets: &Assets, now: OffsetDateTime, behind_switche
             Overlay::Options { id, .. } => out
                 .controls
                 .iter()
-                .find(|control| control.target == Target::App(id.clone()) || control.target == Target::DockApp(id.clone()))
+                .find(|control| control.target == Target::App(id.as_str().into()) || control.target == Target::DockApp(id.as_str().into()))
                 .map(|control| control.rect),
             _ => None,
         };
@@ -960,7 +952,7 @@ fn header(out: &mut Scene, state: &State, assets: &Assets, now: OffsetDateTime) 
         .min(240.);
     let mut x = 84.;
     for input in inputs {
-        let target = Target::Input(input.id.clone());
+        let target = Target::Input(input.id.as_str().into());
         let title = state.preferences.input_title(input);
         let icon = input_icon_asset(state, input);
         let icon_width = input_icon_width(&icon, 24.);
@@ -1093,7 +1085,7 @@ fn corner_menu(out: &mut Scene, state: &State, assets: &Assets) {
         .filter(|input| state.preferences.input_visible(input))
         .map(|input| {
             (
-                Target::Input(input.id.clone()),
+                Target::Input(input.id.as_str().into()),
                 state.preferences.input_title(input).to_owned(),
                 input_icon_asset(state, input),
                 input_status_color(input),
@@ -1238,9 +1230,9 @@ fn tile(
     dock: Option<Rect>,
 ) -> bool {
     let target = if dock.is_some() && state.page == Page::Apps {
-        Target::DockApp(app.id.clone())
+        Target::DockApp(app.id.as_str().into())
     } else {
-        Target::App(app.id.clone())
+        Target::App(app.id.as_str().into())
     };
     out.control(target.clone(), rect, true);
     let viewport = dock.unwrap_or_else(|| state.content_viewport());
@@ -1276,8 +1268,7 @@ fn tile(
     if dock.is_none()
         && state
             .preferences
-            .favorites(&state.inventory.apps)
-            .contains(&app.id)
+            .is_favorite(&state.inventory.apps, &app.id)
     {
         favorite_badge(out, assets, rect, favorite_color);
     }
@@ -1464,7 +1455,7 @@ pub(crate) fn app_face_inset(
         out.draw.push(Draw::AppImage(image, rect, radius, [1.; 4]));
     } else {
         out.image(
-            assets.path(format!("surfaces/{}.png", app.brand)),
+            assets.file(["surfaces/", &app.brand, ".png"]),
             rect,
             radius,
             false,
@@ -1487,7 +1478,7 @@ pub(crate) fn app_face_inset(
             logo_rect.x = visible.center().0 - logo_rect.w / 2.;
         }
         out.image(
-            assets.path(format!("logos/{}.lvec", app.brand)),
+            assets.file(["logos/", &app.brand, ".lvec"]),
             logo_rect,
             0.,
             true,
@@ -1752,7 +1743,7 @@ fn paint_weather_icon(
     if style == WeatherIconStyle::None {
         return;
     }
-    let path = assets.path(style.asset(condition));
+    let path = assets.path(&style.asset(condition));
     if style.monochrome() {
         out.draw
             .push(Draw::TintedImage(path, rect, 0., true, WHITE));
@@ -3403,6 +3394,17 @@ fn settings_content(out: &mut Scene, state: &State, assets: &Assets, now: Offset
                     true,
                 ),
                 (
+                    crate::state::BACK_TO_SOURCE_SETTING,
+                    "backToSource",
+                    "back",
+                    Some(language.t(if state.preferences.back_to_source {
+                        "stateOn"
+                    } else {
+                        "stateOff"
+                    })),
+                    false,
+                ),
+                (
                     2,
                     "reducedMotion",
                     "motion",
@@ -3500,8 +3502,8 @@ fn settings_content(out: &mut Scene, state: &State, assets: &Assets, now: Offset
                 out.shadow(rect, 16., 15., 3., 0.13);
                 out.image(
                     custom.map_or_else(
-                        || assets.path(format!("thumbnails/{id}.jpg")),
-                        |item| item.thumbnail(),
+                        || assets.file(["thumbnails/", id, ".jpg"]),
+                        |item| item.thumbnail().into(),
                     ),
                     rect,
                     16.,
@@ -3855,8 +3857,8 @@ fn widget_grid(out: &mut Scene, state: &State, assets: &Assets, moving: Option<H
         .iter()
         .find(|item| item.id == state.preferences.background)
         .map_or_else(
-            || assets.path(format!("wallpapers/{}.jpg", state.preferences.background)),
-            |item| item.image(),
+            || assets.file(["wallpapers/", &state.preferences.background, ".jpg"]),
+            |item| item.image().into(),
         );
     out.image(background, preview, 20., false);
     out.shape(preview, 20., c(0x111519, 0.35));
@@ -4769,11 +4771,7 @@ fn options(out: &mut Scene, state: &State, assets: &Assets, id: &str, anchor: Op
     );
     let background = matches!(state.overlay, Some(Overlay::BackgroundOptions { .. }));
     let app = state.inventory.apps.iter().find(|app| app.id == id);
-    let favorite = state
-        .preferences
-        .favorites(&state.inventory.apps)
-        .iter()
-        .any(|item| item == id);
+    let favorite = state.preferences.is_favorite(&state.inventory.apps, id);
     let deletable = if background {
         state.can_delete_background(id) && state.deleting_wallpaper.is_none()
     } else {
@@ -4807,8 +4805,8 @@ fn options(out: &mut Scene, state: &State, assets: &Assets, id: &str, anchor: Op
             .iter()
             .find(|item| item.id == id)
             .map_or_else(
-                || assets.path(format!("thumbnails/{id}.jpg")),
-                |item| item.thumbnail(),
+                || assets.file(["thumbnails/", id, ".jpg"]),
+                |item| item.thumbnail().into(),
             );
         out.image(path, card, 16., false);
         out.border(card, 16., 1., c(0xffffff, 0.086));
@@ -5308,7 +5306,7 @@ mod tests {
                         .iter()
                         .find_map(|draw| match draw {
                             Draw::TintedImage(path, rect, ..)
-                                if path == &assets.path(format!("ui-icons/{name}.lvec")) =>
+                                if path == &assets.file(["ui-icons/", name, ".lvec"]) =>
                             {
                                 Some(*rect)
                             }
@@ -5516,23 +5514,12 @@ mod tests {
         Assets {
             root: PathBuf::new(),
             version: "test".into(),
-            metrics: BTreeMap::from([
-                (
-                    "display-500".into(),
-                    crate::font_metrics::Advances::Individual(BTreeMap::from([('W', 1.)])),
-                ),
-                (
-                    "500".into(),
-                    crate::font_metrics::Advances::Individual(BTreeMap::from([('W', 1.2)])),
-                ),
-                (
-                    "fallback-500".into(),
-                    crate::font_metrics::Advances::Individual(BTreeMap::from([
-                        ('界', 1.),
-                        ('한', 1.),
-                    ])),
-                ),
-            ]),
+            fonts: crate::font::Faces::of_widths(
+                500,
+                &[('W', 1200)],
+                &[('界', 1000), ('한', 1000)],
+            ),
+            paths: Default::default(),
             artwork: crate::app_artwork::Service::new(false),
         }
     }

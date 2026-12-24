@@ -337,6 +337,8 @@ pub enum Request {
     Refresh,
     RefreshInputs,
     Launch(String),
+    /// Open what the TV showed before Luma, or else this app or input Luma opened last.
+    LastSource(Option<String>),
     Uninstall(String),
     /// Read (`None`) or change Luma's TV input registration.
     TvInput(Option<bool>),
@@ -349,6 +351,8 @@ pub enum Response {
         id: String,
         result: Result<(), String>,
     },
+    /// The app or input Back returned to; None without a recent one.
+    LastSource(Result<Option<String>, String>),
     Uninstalled {
         id: String,
         result: Result<(), String>,
@@ -549,25 +553,18 @@ impl Platform {
                         Response::Uninstalled { id, result }
                     }
                     Request::Launch(id) => {
-                        let result = if webos {
-                            if crate::scroll_preview::is_placeholder(&id) {
-                                Err("Scroll preview cards cannot be launched".into())
-                            } else if id.starts_with("luma.usb.") {
-                                usb::launch(&id)
-                            } else if !valid_app_id(&id) {
-                                Err("Invalid application identifier".into())
-                            } else {
-                                call(
-                                    "luna://com.webos.applicationManager/launch",
-                                    json!({"id": id}),
-                                )
-                                .map(|_| ())
-                            }
-                        } else {
-                            Ok(())
-                        };
+                        let result = if webos { launch(&id) } else { Ok(()) };
                         Response::Launched { id, result }
                     }
+                    Request::LastSource(known) => Response::LastSource(if webos {
+                        crate::recents::reopen(
+                            known,
+                            recent_call(&crate::recents::Command::List),
+                            launch,
+                        )
+                    } else {
+                        Ok(known.or_else(|| Some(crate::recents::demo().first()?.app.id.clone())))
+                    }),
                     Request::TvInput(request) => Response::TvInput {
                         request,
                         result: if webos {
@@ -1008,7 +1005,9 @@ pub fn read_app_icons(source: &app_artwork::Source) -> Result<Vec<Vec<u8>>, Stri
             }
             remaining -= hex.len() / 2;
             hex.as_bytes()
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| {
                     let digit = |b: u8| {
                         (b as char)
@@ -1063,7 +1062,9 @@ fn display_jpeg(reply: &Value) -> Result<Vec<u8>, String> {
     }
     let bytes: Vec<u8> = hex
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let digit = |b: u8| {
                 (b as char)
@@ -1212,6 +1213,23 @@ fn tv_clock() -> Option<bool> {
     );
     eprintln!("Luma TV clock: {clock:?}");
     clock
+}
+
+fn launch(id: &str) -> Result<(), String> {
+    if crate::scroll_preview::is_placeholder(id) {
+        return Err("Scroll preview cards cannot be launched".into());
+    }
+    if id.starts_with("luma.usb.") {
+        return usb::launch(id);
+    }
+    if !valid_app_id(id) {
+        return Err("Invalid application identifier".into());
+    }
+    call(
+        "luna://com.webos.applicationManager/launch",
+        json!({"id": id}),
+    )
+    .map(drop)
 }
 
 pub(crate) fn recent_call(command: &crate::recents::Command) -> Result<Value, String> {

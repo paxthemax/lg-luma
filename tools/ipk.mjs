@@ -1,22 +1,18 @@
 // Inspect the actual IPK, and normalize only Luma-owned entries. The webOS CLI
 // emits world-writable directories; boot scripts need app-owned 0755 parents.
-import { gunzipSync, gzipSync, zstdDecompressSync } from 'node:zlib';
+import { gunzipSync, gzipSync } from 'node:zlib';
 
+// Mirrors the runtime checks in vector-geometry/src/mesh.rs.
 export function validMesh(data) {
-  if (data.length < 20) return false;
-  const count = data.readUInt32LE(16);
-  if (!count || count > 1_000_000 || count % 3) return false;
-  const magic = data.subarray(0, 8).toString();
-  if (magic === 'LUMAVEC1') return data.length === 20 + count * 36;
-  if (magic !== 'LUMAVEC2' || data.length < 24) return false;
-  const unique = data.readUInt32LE(20);
-  const start = 24 + unique * 36;
-  if (!unique || unique > 65535 || data.length !== start + count * 2) return false;
-  let index = 0;
-  for (let i = 0; i < count; i++) {
-    index = (index + data[start + i] + 256 * data[start + count + i]) & 0xffff;
-    if (index >= unique) return false;
-  }
+  if (data.length < 24 || data.subarray(0, 8).toString() !== 'LUMAVEC3') return false;
+  const indices = data.readUInt32LE(16);
+  const vertices = data.readUInt32LE(20);
+  if (!indices || indices > 1_000_000 || indices % 3) return false;
+  if (!vertices || vertices > 65535) return false;
+  const start = 24 + vertices * 24;
+  if (data.length !== start + indices * 2) return false;
+  for (let offset = start; offset < data.length; offset += 2)
+    if (data.readUInt16LE(offset) >= vertices) return false;
   return true;
 }
 
@@ -121,24 +117,18 @@ export function normalizeAndVerifyPackage(bytes, manifest) {
     'lib/libSDL2-2.0.so.0',
     'licenses/sdl2.txt',
     'licenses/lucide.txt',
-    'assets/font-metrics.json',
     'assets/font-license.txt',
     'assets/font-cjk-license.txt',
     'assets/font-he-license.txt',
     'assets/version.txt',
-    ...[350, 400, 450, 500, 550, 600, 650, 800].flatMap((weight) => [
-      `assets/font-${weight}.ttf`,
-      `assets/font-display-${weight}.ttf`,
+    ...[350, 400, 450, 500, 550, 600, 650, 800].map((weight) => `assets/font-${weight}.glyphs`),
+    ...['cjk', 'kr', 'he'].flatMap((family) => [
+      `assets/font-${family}-400.glyphs`,
+      `assets/font-${family}-500.glyphs`,
     ]),
-    'assets/font-cjk-400.ttf.zst',
-    'assets/font-cjk-500.ttf.zst',
-    'assets/font-kr-400.ttf.zst',
-    'assets/font-kr-500.ttf.zst',
     'assets/weather/kuankuan/LICENSE',
     'assets/weather/sources.json',
     'licenses/zstd.txt',
-    'assets/font-he-400.ttf',
-    'assets/font-he-500.ttf',
     'assets/wallpapers/midnight.jpg',
     'assets/wallpapers/midnight-plain.jpg',
     'assets/wallpapers/midnight.glass.png',
@@ -183,13 +173,10 @@ export function normalizeAndVerifyPackage(bytes, manifest) {
     if (!validMesh(file.data)) throw new Error(`Invalid packaged vector geometry: ${file.name}`);
   }
   for (const file of owned) {
-    if (file.name.endsWith('.ai') || /\/font(?:-(?:cjk|kr)-(?:400|500))?\.ttf$/.test(file.name))
+    if (/\.(?:ai|ttf|ttf\.zst)$/.test(file.name))
       throw new Error(`Unexpected build-only asset: ${file.name}`);
-    if (file.name.endsWith('.ttf.zst')) {
-      const face = zstdDecompressSync(file.data, { maxOutputLength: 16 * 1024 * 1024 });
-      if (face.length < 12 || face.readUInt32BE(0) !== 0x00010000)
-        throw new Error(`Invalid compressed TrueType font: ${file.name}`);
-    }
+    if (file.name.endsWith('.glyphs') && file.data.subarray(0, 8).toString() !== 'LUMAGLY1')
+      throw new Error(`Invalid font: ${file.name}`);
     if (!['', '0', '5'].includes(file.type))
       throw new Error(`Unexpected package entry type: ${file.name}`);
     const executable =

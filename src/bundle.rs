@@ -11,10 +11,6 @@ macro_rules! unpack {
     };
 }
 
-pub fn translations() -> Vec<u8> {
-    unpack!("messages.json")
-}
-
 pub enum Page {
     Tiles,
     Wallpaper,

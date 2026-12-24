@@ -365,7 +365,7 @@ fn decode_image(bytes: &[u8]) -> Option<std::sync::Arc<crate::app_artwork::Artwo
     bytes.hash(&mut hash);
     Some(std::sync::Arc::new(crate::app_artwork::Artwork {
         key: format!("widget-image:{:016x}", hash.finish()),
-        pixels,
+        pixels: pixels.into(),
         backdrop: [[0; 3]; 2],
     }))
 }
@@ -382,7 +382,7 @@ mod tests {
             .write_to(&mut bytes, image::ImageFormat::Png)
             .unwrap();
         let image = decode_image(bytes.get_ref()).unwrap();
-        assert_eq!(image.pixels.dimensions(), (320, 160));
+        assert_eq!((image.pixels.width, image.pixels.height), (320, 160));
         let mut cache = scheduler::FeedCache::default();
         cache.images.insert("photo".into(), image.clone());
         let mut source = Source::default();
