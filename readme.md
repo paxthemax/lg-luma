@@ -88,10 +88,10 @@ On an LG TV with webOS 4.10, on Home, two cold starts each:
 
 | TV measurement              | Upstream | This rewrite |
 | --------------------------- | -------: | -----------: |
-| Private memory              |  20.1 MB |      12.4 MB |
-| Resident memory             |  71.9 MB |      57.8 MB |
-| CPU time to start, warm     |    2.6 s |        2.1 s |
-| CPU time for 20 key presses |   0.25 s |       0.22 s |
+| Private memory              |  20.1 MB |      12.9 MB |
+| Resident memory             |  71.9 MB |      57.7 MB |
+| CPU time to start, warm     |    2.6 s |        2.3 s |
+| CPU time for 20 key presses |   0.25 s |       0.21 s |
 
 The very first start after installing takes 3.0 s of CPU time, because it rebuilds the image cache.
 
