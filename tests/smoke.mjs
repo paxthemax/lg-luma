@@ -469,6 +469,15 @@ try {
   const stayedHome = await scenario('back-stays-home', `${turnBackOff},home,back,wait`);
   assert.equal(stayedHome.preferences.back_to_source, false);
   assert.ok(!stayedHome.ui_text.some((text) => text.startsWith('Desktop preview')));
+  const idle = 'settings,right,down,down,down,down,down,down,enter';
+  const idlePicker = await scenario('idle-off', idle);
+  assert.equal(idlePicker.subpage, 'IdleOff');
+  assert.deepEqual(idlePicker.focus, { Choice: 3 });
+  for (const label of ['Turn off when idle', 'Off', '15 min', '2 h'])
+    assert.ok(idlePicker.ui_text.includes(label));
+  const idleNever = await scenario('idle-never', `${idle},up,up,up,enter`);
+  assert.equal(idleNever.subpage, null);
+  assert.equal(idleNever.preferences.idle_off_minutes, 0);
   await fs.writeFile(preferences, originalPreferences);
   const appOptions = await scenario('app-options', `${manageApps},enter`);
   assert.deepEqual(appOptions.focus, 'OpenApp');
@@ -691,7 +700,7 @@ try {
     125,
   );
   assert.ok(retryRemote.ui_text.includes('Blue'));
-  const running = `${setupRemote},button:back,up,up,up,up`;
+  const running = `${setupRemote},button:back,up,up,up,up,up`;
   const mapper = await scenario('button-mapper', running);
   assert.ok(mapper.ui_text.includes('Open Luma with'));
   assert.deepEqual(
@@ -738,7 +747,10 @@ try {
   const advancedPicker = await scenario('remote-advanced', `${running},down,down,down,right`);
   assert.equal(advancedPicker.subpage, 'AdvancedShortcut');
   assert.deepEqual(advancedPicker.focus, { Choice: 0 });
-  const buttonMapper = `${running},down,down,down,down`;
+  const sourcePicker = await scenario('remote-source', `${running},down,down,down,down,right`);
+  assert.equal(sourcePicker.subpage, 'LastSourceShortcut');
+  assert.deepEqual(sourcePicker.focus, { Choice: 0 });
+  const buttonMapper = `${running},down,down,down,down,down`;
   // The fresh mapper lists its Back binding between Map button and Settings.
   const mapperSettings = buttonMapper + ',down,down,right';
   const nested = await scenario('button-mapper-navigation', `${mapperSettings},left`);

@@ -213,7 +213,8 @@ fn the_last_source_is_the_newest_app_or_input_and_never_luma() {
     };
     let reopened = |known: Option<&str>, history| {
         let mut opened = None;
-        let result = recents::reopen(known.map(str::to_owned), history, |id| {
+        let known = known.map(str::to_owned);
+        let result = recents::reopen(&recents::Front::Luma, known, history, |id| {
             opened = Some(id.to_owned());
             Ok(())
         });
@@ -241,7 +242,110 @@ fn the_last_source_is_the_newest_app_or_input_and_never_luma() {
     );
     assert_eq!(reopened(None, history(&[])), Ok(None));
     assert_eq!(reopened(None, Err("denied".into())), Err("denied".into()));
-    assert!(recents::reopen(None, history(&["netflix"]), |_| Err("busy".into())).is_err());
+    let busy = |_: &str| Err("busy".into());
+    assert!(recents::reopen(&recents::Front::Luma, None, history(&["netflix"]), busy).is_err());
+}
+
+#[test]
+fn the_last_source_button_swaps_the_last_two_sources() {
+    use recents::Front;
+    let hdmi = "com.webos.app.hdmi3";
+    let swap = |front: Front, known: Option<&str>, ids: &[&str]| {
+        let entries: Vec<_> = ids.iter().map(|id| json!({"appId": id})).collect();
+        let history = Ok(json!({"returnValue": true, "recentsAppList": entries}));
+        recents::reopen(&front, known.map(str::to_owned), history, |_| Ok(())).unwrap()
+    };
+    let showing = |id: &str| Front::behind(Ok(json!({"returnValue": true, "appId": id})));
+    assert_eq!(
+        swap(showing(hdmi), None, &[hdmi, "netflix", "browser"]).as_deref(),
+        Some("netflix")
+    );
+    assert_eq!(
+        swap(showing("netflix"), None, &["netflix", hdmi]).as_deref(),
+        Some(hdmi)
+    );
+    // LG's settings are not in the history: the newest entry is what they cover.
+    assert_eq!(
+        swap(showing("com.palm.app.settings"), None, &[hdmi, "netflix"]).as_deref(),
+        Some(hdmi)
+    );
+    // Without a usable name, the newest entry is the one in front.
+    for unnamed in [showing(""), showing(crate::platform::APP_ID)] {
+        assert_eq!(unnamed, Front::Unknown);
+        assert_eq!(
+            swap(unnamed, None, &[hdmi, "netflix"]).as_deref(),
+            Some("netflix")
+        );
+    }
+    assert_eq!(Front::behind(Err("denied".into())), Front::Unknown);
+    // Nothing to swap with, and never a second launch of what is already there.
+    assert_eq!(swap(showing(hdmi), None, &[hdmi]), None);
+    assert_eq!(swap(showing(hdmi), Some(hdmi), &[hdmi]), None);
+    assert_eq!(
+        swap(showing(hdmi), Some("netflix"), &[hdmi]).as_deref(),
+        Some("netflix")
+    );
+}
+
+#[test]
+fn the_last_source_button_works_over_other_apps_and_opens_one_at_a_time() {
+    use crate::state::Effect;
+    let mut state = ready();
+    assert_eq!(state.last_source_button(true), [Effect::LastSource]);
+    assert_eq!(state.last_source_button(false), [Effect::SwapSource]);
+    // The switch for Back on Home is about Back alone.
+    state.preferences.back_to_source = false;
+    assert_eq!(state.last_source_button(true), [Effect::LastSource]);
+    state.launching = true;
+    assert!(state.last_source_button(true).is_empty());
+    assert!(state.last_source_button(false).is_empty());
+}
+
+#[test]
+fn turning_off_when_idle_is_chosen_in_settings_and_warns_until_input() {
+    use crate::idle::Limit;
+    use crate::model::Preferences;
+    use crate::state::{Effect, IDLE_OFF_SETTING, Subpage, Target};
+    let limit = |minutes: u16| Limit::try_from(minutes).unwrap();
+    let mut state = ready();
+    assert_eq!(state.preferences.idle_off_minutes, limit(15));
+    state.open(2);
+    state.focus = Target::Setting(IDLE_OFF_SETTING);
+    assert!(controls(&state).iter().any(|c| c.target == state.focus));
+    assert!(state.activate().is_empty());
+    assert_eq!(state.subpage, Some(Subpage::IdleOff));
+    assert_eq!(state.focus, Target::Choice(3));
+    for _ in 0..3 {
+        state.navigate(Direction::Up);
+    }
+    assert_eq!(state.focus, Target::Choice(0));
+    assert_eq!(state.activate(), [Effect::Save]);
+    assert_eq!(state.preferences.idle_off_minutes, limit(0));
+    assert_eq!(state.focus, Target::Setting(IDLE_OFF_SETTING));
+    let saved = serde_json::to_value(&state.preferences).unwrap();
+    assert_eq!(saved["idle_off_minutes"], 0);
+    let loaded: Preferences = serde_json::from_value(saved).unwrap();
+    assert_eq!(loaded.idle_off_minutes, limit(0));
+
+    // Paired pages change it only when they say so.
+    let mut settings = crate::web_settings::Settings::of(&loaded);
+    settings.idle_off_minutes = None;
+    state.apply_web_settings(settings.clone());
+    assert_eq!(state.preferences.idle_off_minutes, limit(0));
+    settings.idle_off_minutes = Some(limit(30));
+    assert_eq!(state.apply_web_settings(settings), [Effect::Save]);
+    assert_eq!(state.preferences.idle_off_minutes, limit(30));
+
+    // The warning outlives an ordinary notice, and ending it removes only itself.
+    state.notify("Other");
+    state.end_idle_warning();
+    assert!(state.notice.is_some());
+    state.warn_idle();
+    state.notice.as_mut().unwrap().1 -= std::time::Duration::from_secs(50);
+    state.tick();
+    assert!(state.notice.is_some());
+    state.end_idle_warning();
+    assert!(state.notice.is_none() && !state.idle_warning);
 }
 
 #[test]

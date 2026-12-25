@@ -7,6 +7,7 @@ pub enum Destination {
     Switcher,
     Quick,
     Advanced,
+    LastSource,
 }
 
 impl Destination {
@@ -15,6 +16,8 @@ impl Destination {
             Self::Switcher => "switcher",
             Self::Quick => "quick",
             Self::Advanced => "advanced",
+            // Not "previous": edits carry the shortcut they replace under that name.
+            Self::LastSource => "source",
         }
     }
 
@@ -26,7 +29,12 @@ impl Destination {
         edits.next().is_none().then_some(destination)
     }
 
-    pub const ALL: [Self; 3] = [Self::Switcher, Self::Quick, Self::Advanced];
+    pub const ALL: [Self; 4] = [
+        Self::Switcher,
+        Self::Quick,
+        Self::Advanced,
+        Self::LastSource,
+    ];
 }
 pub const GESTURES: &[(&str, &str)] = &[
     ("long", "mapperLong"),
@@ -50,6 +58,7 @@ impl Destination {
             Self::Switcher => ("Luma (app switcher)", "lumaSwitcher"),
             Self::Quick => ("Luma (quick settings)", "lumaQuickSettings"),
             Self::Advanced => ("Luma (advanced settings)", "lumaAdvancedSettings"),
+            Self::LastSource => ("Luma (last source)", "lumaLastSource"),
         };
         json!({"function":"launch_app","inputs":{"app_id":crate::APP,"app_title":title,"params":{(param):true}}})
     }
@@ -139,6 +148,18 @@ fn quick_settings_and_switcher_can_share_a_button_but_never_a_gesture() {
     assert_eq!(
         Destination::edit(&json!({"quick":"off","advanced":"off"})),
         None
+    );
+    let flip = LastSource.change(&all, "back_double").unwrap();
+    assert_eq!(
+        flip["back"]["double"]["inputs"]["params"],
+        json!({"lumaLastSource":true})
+    );
+    assert_eq!(LastSource.current(&flip), "back_double");
+    assert!(LastSource.change(&all, "settings_double").is_none());
+    assert_eq!(LastSource.change(&flip, "off").unwrap(), all);
+    assert_eq!(
+        Destination::edit(&json!({"source":"off","previous":"back_double"})),
+        Some(LastSource)
     );
     let moved = Quick.change(&both, "code_241_short").unwrap();
     assert_eq!(Quick.current(&moved), "code_241_short");

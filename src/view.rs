@@ -2629,6 +2629,7 @@ fn settings_sidebar(out: &mut Scene, state: &State, assets: &Assets) {
                 Some(Subpage::SwitcherShortcut) => language.t("remoteSwitcher"),
                 Some(Subpage::QuickShortcut) => language.t("remoteQuick"),
                 Some(Subpage::AdvancedShortcut) => language.t("remoteAdvanced"),
+                Some(Subpage::LastSourceShortcut) => language.t("remoteLastSource"),
                 Some(Subpage::Language) => language.t("language"),
                 Some(Subpage::AppSorting) => language.t("sorting"),
                 Some(Subpage::AppDrawerStyle) => language.t("style"),
@@ -2636,6 +2637,7 @@ fn settings_sidebar(out: &mut Scene, state: &State, assets: &Assets) {
                 Some(Subpage::AppSwitcher) => language.t("appSwitcher"),
                 Some(Subpage::TextRendering) => language.t("textRendering"),
                 Some(Subpage::WallpaperRotation) => language.t("wallpaperCycle"),
+                Some(Subpage::IdleOff) => language.t("idleOff"),
                 Some(Subpage::WebAccess) => language.t("webAccess"),
                 Some(Subpage::GuestWifi) => language.t("guestWifi"),
                 Some(Subpage::Attributions) => language.t("attributions"),
@@ -2869,6 +2871,11 @@ fn button_mapper(out: &mut Scene, state: &State, assets: &Assets) {
                 crate::state::ADVANCED_ROW,
                 "remoteAdvanced",
                 &state.advanced_shortcut,
+            ),
+            (
+                crate::state::LAST_SOURCE_ROW,
+                "remoteLastSource",
+                &state.source_shortcut,
             ),
         ] {
             let value = options
@@ -3126,7 +3133,19 @@ fn settings_content(out: &mut Scene, state: &State, assets: &Assets, now: Offset
         }
         let switcher_options;
         let rotation_labels;
+        let idle_labels;
         let options: Vec<(&str, Option<&str>, bool)> = match subpage {
+            Subpage::IdleOff => {
+                idle_labels = crate::idle::Limit::ALL.map(|limit| limit.label(language));
+                idle_labels
+                    .iter()
+                    .zip(crate::idle::Limit::ALL)
+                    .map(|(label, limit)| {
+                        let selected = limit == state.preferences.idle_off_minutes;
+                        (label.as_str(), None, selected)
+                    })
+                    .collect()
+            }
             Subpage::WallpaperRotation => {
                 rotation_labels = crate::wallpaper_cycle::Interval::ALL.map(|i| i.label(language));
                 let selected = state
@@ -3139,8 +3158,12 @@ fn settings_content(out: &mut Scene, state: &State, assets: &Assets, now: Offset
                     .map(|(label, interval)| (label, None, interval == selected))
                     .collect()
             }
-            Subpage::SwitcherShortcut | Subpage::QuickShortcut | Subpage::AdvancedShortcut => {
+            Subpage::SwitcherShortcut
+            | Subpage::QuickShortcut
+            | Subpage::AdvancedShortcut
+            | Subpage::LastSourceShortcut => {
                 let current = match state.subpage {
+                    Some(Subpage::LastSourceShortcut) => &state.source_shortcut,
                     Some(Subpage::AdvancedShortcut) => &state.advanced_shortcut,
                     Some(Subpage::QuickShortcut) => &state.quick_shortcut,
                     _ => &state.switcher_shortcut,
@@ -3371,6 +3394,7 @@ fn settings_content(out: &mut Scene, state: &State, assets: &Assets, now: Offset
             out.draw.push(Draw::Clip(None));
         }
         0 => {
+            let idle_off = state.preferences.idle_off_minutes.label(language);
             for (position, (index, key, icon, value, chevron)) in [
                 (1, "clock", "clock", None, true),
                 (4, "language", "language", Some(language.name()), true),
@@ -3403,6 +3427,13 @@ fn settings_content(out: &mut Scene, state: &State, assets: &Assets, now: Offset
                         "stateOff"
                     })),
                     false,
+                ),
+                (
+                    crate::state::IDLE_OFF_SETTING,
+                    "idleOff",
+                    "power",
+                    Some(&idle_off),
+                    true,
                 ),
                 (
                     2,
@@ -5241,7 +5272,7 @@ fn keyboard(out: &mut Scene, state: &State, assets: &Assets) {
 
 fn toast(out: &mut Scene, state: &State, assets: &Assets, notice: &str) {
     let start = out.draw.len();
-    let notice = notice.trim_end_matches(['.', '。']);
+    let notice = notice.trim_end_matches('.');
     let style = text(20.8, 550, -0.02);
     let width = (assets.width(notice, style).ceil() + 42.).clamp(42., 1856.);
     let text_height =
@@ -5514,11 +5545,7 @@ mod tests {
         Assets {
             root: PathBuf::new(),
             version: "test".into(),
-            fonts: crate::font::Faces::of_widths(
-                500,
-                &[('W', 1200)],
-                &[('界', 1000), ('한', 1000)],
-            ),
+            fonts: crate::font::Faces::of_widths(500, &[('W', 1200)], &[('ש', 1000), ('→', 1000)]),
             paths: Default::default(),
             artwork: crate::app_artwork::Service::new(false),
         }
@@ -5693,8 +5720,7 @@ mod tests {
             for hour in [2, 9, 15, 20] {
                 for name in [
                     "W".repeat(40),
-                    "界".repeat(40),
-                    "한".repeat(40),
+                    "ש".repeat(40),
                     "Alexandra Catherine Elizabeth Montgomery".into(),
                 ] {
                     let greeting = language.greeting(hour, &name);

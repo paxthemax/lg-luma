@@ -5,7 +5,9 @@ A native launcher for rooted LG webOS TVs, inspired by Apple TV.
 > [!NOTE]
 > **This is a rewrite of [ecklf/lg-luma](https://github.com/ecklf/lg-luma)** aimed at using as
 > little memory and doing as little work per frame as possible. It looks the same and has the
-> same features, plus [Back returns to the last source](#back-returns-to-the-last-source).
+> same features, plus [Back returns to the last source](#back-returns-to-the-last-source), a
+> [last source button](#last-source-button) and [turning off when idle](#turn-off-when-idle).
+> Chinese, Japanese and Korean text is not supported.
 > See [what was rewritten and what it saves](#about-this-rewrite). So far it has run on one TV, with webOS 4.10.
 
 https://github.com/user-attachments/assets/14fb7450-6e4e-47b5-85c6-0abd6897498d
@@ -40,19 +42,21 @@ https://github.com/user-attachments/assets/14fb7450-6e4e-47b5-85c6-0abd6897498d
   - Organize apps, pin favorites and customize input names and icons.
   - Jump to a recent app or input without returning to Home. The [App Switcher](#app-switcher)
     opens as a native overlay.
-  - Press **Back** on Home to [return to the last app or input](#back-returns-to-the-last-source).
+  - Press **Back** on Home to [return to the last app or input](#back-returns-to-the-last-source),
+    or give a remote button the job of [swapping the last two](#last-source-button) from anywhere.
 - **Home screen**
   - Upload your photos and choose a rotation interval from 1 minute to 24 hours in **Settings → Background → Rotation**. Rotation is off by default. When enabled, it also advances once when Luma starts.
   - Use built-in Weather, [Weather Forecast](WIDGETS.md#weather-forecast), stock and crypto widgets, or build your own with the [Lua Widget SDK](WIDGETS.md).
 - **Remote and automation**
   - [Remap remote buttons](#remap-buttons) by app and assign actions to single, double or long presses.
   - Trigger webhooks from Home with [Invoke Endpoint widgets](#invoke-endpoint-widgets).
+  - The TV [turns off after 15 minutes without input](#turn-off-when-idle) while Luma is on screen.
 - **Control Center**
   - [Pair a phone or computer](#device-pairing-web-access) to manage Luma. Enable **Full Control**
     to use it as a TV remote with a live preview.
   - [Share guest Wi-Fi](#control-center-and-guest-wi-fi) with an on-screen QR code.
 
-Luma is available in **20 languages**. Find the **in-app updater** under **Settings → System**.
+Luma is available in **18 languages**. Find the **in-app updater** under **Settings → System**.
 Use the bell beside Check or Install to mute update notifications. Luma will still check for updates.
 
 Replay the latest feature guide under **Settings → System → What’s new** on the TV or a paired
@@ -65,17 +69,16 @@ drawing code and most of what runs every frame. Kept from upstream, with small c
 navigation, widgets, TV services, the button mapper, the App Switcher, companion pages and installer
 scripts.
 
-| Desktop measurement           | Scene               | Upstream | This rewrite |
-| ----------------------------- | ------------------- | -------: | -----------: |
-| Heap in use once settled      | Home                |   3.5 MB |       0.4 MB |
-|                               | App library         |   3.9 MB |       0.5 MB |
-|                               | Settings in Chinese |  23.9 MB |       0.8 MB |
-| Peak heap while starting      | Home                |  23.3 MB |      17.1 MB |
-| Allocations per redrawn frame | Home                |      586 |           88 |
-|                               | App library         |    1,007 |          123 |
-| CPU instructions per frame    | Home                |     567k |         349k |
-|                               | App library         |   1,198k |         800k |
-| Image and card textures       | App library         |  31.7 MB |      13.4 MB |
+| Desktop measurement           | Scene       | Upstream | This rewrite |
+| ----------------------------- | ----------- | -------: | -----------: |
+| Heap in use once settled      | Home        |   3.5 MB |       0.4 MB |
+|                               | App library |   3.9 MB |       0.5 MB |
+| Peak heap while starting      | Home        |  23.3 MB |      17.1 MB |
+| Allocations per redrawn frame | Home        |      586 |           88 |
+|                               | App library |    1,007 |          123 |
+| CPU instructions per frame    | Home        |     567k |         349k |
+|                               | App library |   1,198k |         800k |
+| Image and card textures       | App library |  31.7 MB |      13.4 MB |
 
 Measured on a desktop with software rendering, on the same scenes and settings. They compare the two
 versions; they are **not TV measurements**. Instructions are for the main thread, without the graphics
@@ -96,7 +99,7 @@ Screenshots of 14 scenes differ from upstream by at most 2 of 255 levels in any 
 from the new row in Settings.
 
 - **Fonts and logos are mapped, not loaded.** They are stored in the form they are used in, so the
-  system can share and drop their pages. An open Chinese font no longer costs about 20 MB.
+  system can share and drop their pages.
 - **Graphics memory:** smaller vertices, one shared index buffer, small card surfaces, and app icons
   that live on the GPU only.
 - **Per frame:** labels, translations and file paths are shared instead of copied, and the data for
@@ -104,8 +107,7 @@ from the new row in Settings.
 - **In the background:** ten seconds after you open an app, Luma gives back everything the Home
   screen on display does not need.
 
-The trade-off is a larger download: fonts are stored for direct access rather than for size.
-The IPK is 24.1 MB instead of 19.6 MB.
+The IPK is 7.9 MB instead of 19.6 MB, because the Chinese and Korean fonts are gone.
 
 ## Compatibility
 
@@ -474,6 +476,24 @@ Luma asks the TV for its recent apps and inputs, as the App Switcher does. If th
 it uses the last app or input you opened from Luma. Holding Back does not trigger this, so it can still open the App Switcher.
 
 To turn this off, use **Settings → General → Back on Home returns to last source** on the TV or a
+paired device.
+
+### Last source button
+
+Pick a button that swaps the last two apps or inputs, like the last-channel key of a TV remote: from
+HDMI 1 to Netflix, and back with the next press. Nothing of Luma appears in between.
+
+1. [Set up the mapper](#remap-buttons).
+2. Open **Settings → Remote → Go to last source with** on the TV or a paired device.
+3. Choose a free gesture, such as **Back (Double press)**. **Off** removes it.
+
+### Turn off when idle
+
+While Luma or LG's screen saver over it is on screen, the TV turns off after 15 minutes without input.
+A minute before, Luma says so; press any button to keep the TV on. Luma never turns the TV off while
+another app or an input is on screen.
+
+Change the time, or choose **Off**, under **Settings → General → Turn off when idle** on the TV or a
 paired device.
 
 ### App Switcher

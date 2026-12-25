@@ -568,6 +568,9 @@ pub struct Preferences {
     pub ui_sounds: bool,
     /// Back with nothing left to close on Home opens the app or input shown before Luma.
     pub back_to_source: bool,
+    /// Minutes without input, with Luma in front, before the TV turns off.
+    #[serde(deserialize_with = "crate::idle::deserialize_limit")]
+    pub idle_off_minutes: crate::idle::Limit,
     pub show_seconds: bool,
     pub show_greeting: bool,
     pub greeting_name: String,
@@ -655,6 +658,7 @@ impl Default for Preferences {
             switcher_clock: false,
             ui_sounds: false,
             back_to_source: true,
+            idle_off_minutes: Default::default(),
             show_seconds: false,
             show_greeting: true,
             greeting_name: String::new(),

@@ -326,6 +326,8 @@ fn host_home_target() -> Option<String> {
     )
 }
 
+const FOREGROUND: &str = "luna://com.webos.applicationManager/getForegroundAppInfo";
+
 // These operations share the TV helper's nonblocking shortcut lock. Keep
 // them on one FIFO so an automatic check cannot race the next edit.
 pub enum ButtonJob {
@@ -337,8 +339,13 @@ pub enum Request {
     Refresh,
     RefreshInputs,
     Launch(String),
-    /// Open what the TV showed before Luma, or else this app or input Luma opened last.
-    LastSource(Option<String>),
+    /// Turn the TV off, unless it shows something other than Luma, which has this app ID.
+    IdleOff(&'static str),
+    /// Open the source before the one in front, or else the `known` one Luma opened last.
+    LastSource {
+        known: Option<String>,
+        luma_in_front: bool,
+    },
     Uninstall(String),
     /// Read (`None`) or change Luma's TV input registration.
     TvInput(Option<bool>),
@@ -556,12 +563,19 @@ impl Platform {
                         let result = if webos { launch(&id) } else { Ok(()) };
                         Response::Launched { id, result }
                     }
-                    Request::LastSource(known) => Response::LastSource(if webos {
-                        crate::recents::reopen(
-                            known,
-                            recent_call(&crate::recents::Command::List),
-                            launch,
-                        )
+                    Request::IdleOff(luma) => {
+                        match if webos { idle_off(luma) } else { Ok(false) } {
+                            Ok(true) => eprintln!("Luma idle: turning the TV off"),
+                            Ok(false) => eprintln!("Luma idle: something else is on"),
+                            Err(error) => eprintln!("Luma idle: {error}"),
+                        }
+                        continue;
+                    }
+                    Request::LastSource {
+                        known,
+                        luma_in_front,
+                    } => Response::LastSource(if webos {
+                        last_source(known, luma_in_front)
                     } else {
                         Ok(known.or_else(|| Some(crate::recents::demo().first()?.app.id.clone())))
                     }),
@@ -1230,6 +1244,35 @@ fn launch(id: &str) -> Result<(), String> {
         json!({"id": id}),
     )
     .map(drop)
+}
+
+/// Turns the TV off if it still shows Luma. A failed read leaves it on.
+fn idle_off(luma: &str) -> Result<bool, String> {
+    let power = quick::invoke(
+        "luna://com.webos.service.tvpower/power/getPowerState",
+        &json!({}),
+    )?;
+    let foreground = quick::invoke(FOREGROUND, &json!({}))?;
+    if !crate::idle::may_turn_off(luma, &power, &foreground) {
+        return Ok(false);
+    }
+    quick::invoke(
+        "luna://com.webos.service.tvpower/power/powerOff",
+        &json!({"reason": "remoteKey"}),
+    )
+    .map(|_| true)
+}
+
+/// Opens the source before the one in front. A process that only serves the remote button for
+/// this needs no window, so nothing covers the picture on the way.
+pub fn last_source(known: Option<String>, luma_in_front: bool) -> Result<Option<String>, String> {
+    use crate::recents::{Command, Front, reopen};
+    let front = if luma_in_front {
+        Front::Luma
+    } else {
+        Front::behind(quick::invoke(FOREGROUND, &json!({})))
+    };
+    reopen(&front, known, recent_call(&Command::List), launch)
 }
 
 pub(crate) fn recent_call(command: &crate::recents::Command) -> Result<Value, String> {

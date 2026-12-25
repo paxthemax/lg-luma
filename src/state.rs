@@ -50,10 +50,14 @@ pub const REMOTE_SHORTCUT_ROW: usize = 20;
 pub const SWITCHER_ROW: usize = 21;
 pub const QUICK_ROW: usize = 22;
 pub const ADVANCED_ROW: usize = 23;
+/// The button that swaps the last two sources. The Remote rows are consecutive.
+pub const LAST_SOURCE_ROW: usize = 24;
 /// General › App Switcher, separate from the Remote button binding.
-pub const APP_SWITCHER_SETTING: usize = 24;
+pub const APP_SWITCHER_SETTING: usize = 26;
 /// General › Back on Home returns to the last source.
 pub const BACK_TO_SOURCE_SETTING: usize = 25;
+/// General › Turn off when idle.
+pub const IDLE_OFF_SETTING: usize = 27;
 /// System row registering Luma as a TV input (luma-helper tv-input).
 pub const TV_INPUT_ROW: usize = 18;
 /// App drawer row: the grid turns opaque before the motion ends (smooth_drawer_fade).
@@ -334,6 +338,8 @@ pub enum Subpage {
     SwitcherShortcut,
     QuickShortcut,
     AdvancedShortcut,
+    LastSourceShortcut,
+    IdleOff,
     TextRendering,
     WebAccess,
     GuestWifi,
@@ -406,6 +412,8 @@ pub enum Effect {
     Launch(String),
     /// Open the app or input the TV showed before Luma.
     LastSource,
+    /// The remote's last-source button while something else is in front.
+    SwapSource,
     Uninstall(String),
     DeleteWallpaper(String),
     /// Uploads from before the subtle gradient get their variant in the background.
@@ -458,6 +466,8 @@ pub struct State {
     pub last_source: Option<String>,
     pub uninstalling: Option<String>,
     pub notice: Option<(String, Instant)>,
+    /// The notice says that the TV is about to turn off, and stays until input or then.
+    pub idle_warning: bool,
     pub error: Option<String>,
     pub available_update: Option<String>,
     pub update_status: crate::update::Status,
@@ -499,6 +509,8 @@ pub struct State {
     pub quick_notice: Option<&'static str>,
     pub advanced_shortcut: String,
     pub advanced_notice: Option<&'static str>,
+    pub source_shortcut: String,
+    pub source_notice: Option<&'static str>,
     pub buttons: crate::button_mapper::Session,
     pub web_buttons: crate::button_mapper::Session,
     pub tv_input: TvInput,
@@ -543,6 +555,7 @@ impl State {
             last_source: None,
             uninstalling: None,
             notice: None,
+            idle_warning: false,
             error: None,
             available_update: None,
             update_status: crate::update::Status::Unchecked,
@@ -586,6 +599,8 @@ impl State {
             quick_notice: None,
             advanced_shortcut: "off".into(),
             advanced_notice: None,
+            source_shortcut: "off".into(),
+            source_notice: None,
             buttons: Default::default(),
             web_buttons: Default::default(),
             tv_input: TvInput::Unknown,
@@ -644,6 +659,18 @@ impl State {
     pub fn notify(&mut self, text: impl Into<String>) {
         self.notice = Some((text.into(), Instant::now()));
         self.dirty = true;
+    }
+
+    pub fn warn_idle(&mut self) {
+        self.notify(self.preferences.language.t("idleOffSoon"));
+        self.idle_warning = true;
+    }
+
+    pub fn end_idle_warning(&mut self) {
+        if std::mem::take(&mut self.idle_warning) {
+            self.notice = None;
+            self.dirty = true;
+        }
     }
 
     pub fn update_target(&self) -> Target {
@@ -774,6 +801,7 @@ impl State {
             .notice
             .as_ref()
             .is_some_and(|(_, start)| start.elapsed() > Duration::from_secs(5))
+            && !self.idle_warning
         {
             self.notice = None;
             self.dirty = true;
@@ -1519,7 +1547,10 @@ impl State {
     /// Hover and pointer-down must not move the control before pointer-up.
     pub fn pointer_focus(&mut self, target: Target) {
         if self.remote_page()
-            && matches!(target, Target::Setting(REMOTE_SHORTCUT_ROW..=ADVANCED_ROW))
+            && matches!(
+                target,
+                Target::Setting(REMOTE_SHORTCUT_ROW..=LAST_SOURCE_ROW)
+            )
             && !self.remote_shortcuts_focusable()
         {
             return;
@@ -1809,6 +1840,9 @@ impl State {
             a if a.starts_with("advanced_") => {
                 self.request_switcher(Destination::Advanced, &a["advanced_".len()..], true)
             }
+            a if a.starts_with("source_") => {
+                self.request_switcher(Destination::LastSource, &a["source_".len()..], true)
+            }
             "tv_input" => self.toggle_tv_input(),
             // The page's System tab reads the input registration like the TV's System section.
             "tv_input_status" if self.tv_input == TvInput::Unknown => {
@@ -2055,9 +2089,11 @@ impl State {
             Some(Subpage::SwitcherShortcut) => Target::Setting(SWITCHER_ROW),
             Some(Subpage::QuickShortcut) => Target::Setting(QUICK_ROW),
             Some(Subpage::AdvancedShortcut) => Target::Setting(ADVANCED_ROW),
+            Some(Subpage::LastSourceShortcut) => Target::Setting(LAST_SOURCE_ROW),
             Some(Subpage::Language) => Target::Setting(4),
             Some(Subpage::TextRendering) => Target::Setting(7),
             Some(Subpage::WallpaperRotation) => Target::WallpaperCycle,
+            Some(Subpage::IdleOff) => Target::Setting(IDLE_OFF_SETTING),
             Some(Subpage::AppSorting) => {
                 self.subpage = Some(Subpage::AppDrawer);
                 Target::Setting(10)
@@ -2113,6 +2149,11 @@ impl State {
                 Destination::Advanced,
                 &mut self.advanced_shortcut,
                 &mut self.advanced_notice,
+            ),
+            (
+                Destination::LastSource,
+                &mut self.source_shortcut,
+                &mut self.source_notice,
             ),
         ] {
             if let Ok(result) = &reply
@@ -2178,6 +2219,7 @@ impl State {
                 Destination::Switcher => Subpage::SwitcherShortcut,
                 Destination::Quick => Subpage::QuickShortcut,
                 Destination::Advanced => Subpage::AdvancedShortcut,
+                Destination::LastSource => Subpage::LastSourceShortcut,
             };
             self.finish_shortcut_picker(page, edit_notice.is_none());
         }
@@ -2230,6 +2272,7 @@ impl State {
                     | Subpage::SwitcherShortcut
                     | Subpage::QuickShortcut
                     | Subpage::AdvancedShortcut
+                    | Subpage::LastSourceShortcut
             )
         ) {
             self.close_subpage();
@@ -2771,7 +2814,8 @@ impl State {
                     && let Some(m) = &self.buttons.model
                 {
                     let first = Target::Choice(crate::button_mapper::first_row(m));
-                    if let Target::Setting(row @ REMOTE_SHORTCUT_ROW..=ADVANCED_ROW) = self.focus {
+                    if let Target::Setting(row @ REMOTE_SHORTCUT_ROW..=LAST_SOURCE_ROW) = self.focus
+                    {
                         match direction {
                             Direction::Left => return self.back(),
                             Direction::Right => return self.activate(),
@@ -2779,7 +2823,7 @@ impl State {
                                 self.focus = Target::Setting(row - 1);
                                 self.dirty = true;
                             }
-                            Direction::Down if row < ADVANCED_ROW => {
+                            Direction::Down if row < LAST_SOURCE_ROW => {
                                 self.focus = Target::Setting(row + 1);
                                 self.dirty = true;
                             }
@@ -2795,7 +2839,7 @@ impl State {
                         && matches!(direction, Direction::Up)
                         && self.remote_shortcuts_focusable()
                     {
-                        self.focus = Target::Setting(ADVANCED_ROW);
+                        self.focus = Target::Setting(LAST_SOURCE_ROW);
                         self.dirty = true;
                         return vec![];
                     }
@@ -2806,6 +2850,7 @@ impl State {
             }
             if let Target::Choice(index) = self.focus {
                 let count = match self.subpage {
+                    Some(Subpage::IdleOff) => crate::idle::Limit::ALL.len(),
                     Some(Subpage::WallpaperRotation) => {
                         crate::wallpaper_cycle::Interval::choices().count()
                     }
@@ -3358,7 +3403,7 @@ impl State {
         if self.overlay.is_none()
             && matches!(
                 self.focus,
-                Target::Setting(REMOTE_SHORTCUT_ROW..=ADVANCED_ROW)
+                Target::Setting(REMOTE_SHORTCUT_ROW..=LAST_SOURCE_ROW)
             )
         {
             return self.activate();
@@ -3487,6 +3532,7 @@ impl State {
             Destination::Switcher => (&self.switcher_shortcut, &mut self.switcher_notice),
             Destination::Quick => (&self.quick_shortcut, &mut self.quick_notice),
             Destination::Advanced => (&self.advanced_shortcut, &mut self.advanced_notice),
+            Destination::LastSource => (&self.source_shortcut, &mut self.source_notice),
         };
         model.next = Some(magic_mapper_runtime::editor::Request::Configure(
             serde_json::json!({(destination.field()):value,"previous":previous}),
@@ -4306,6 +4352,9 @@ impl State {
         preferences.ui_sounds = settings.ui_sounds;
         if let Some(enabled) = settings.back_to_source {
             preferences.back_to_source = enabled;
+        }
+        if let Some(limit) = settings.idle_off_minutes {
+            preferences.idle_off_minutes = limit;
         }
         if let Some(enabled) = settings.update_notifications {
             preferences.update_notifications = enabled;
@@ -5238,10 +5287,11 @@ impl State {
                         return self.request_shortcut("status");
                     }
                     REMOTE_SHORTCUT_ROW => return vec![],
-                    row @ (SWITCHER_ROW | QUICK_ROW | ADVANCED_ROW)
+                    row @ (SWITCHER_ROW | QUICK_ROW | ADVANCED_ROW | LAST_SOURCE_ROW)
                         if self.buttons.shortcut_visible() =>
                     {
                         let (page, current) = match row {
+                            LAST_SOURCE_ROW => (Subpage::LastSourceShortcut, &self.source_shortcut),
                             ADVANCED_ROW => (Subpage::AdvancedShortcut, &self.advanced_shortcut),
                             QUICK_ROW => (Subpage::QuickShortcut, &self.quick_shortcut),
                             _ => (Subpage::SwitcherShortcut, &self.switcher_shortcut),
@@ -5254,6 +5304,19 @@ impl State {
                         return vec![];
                     }
                     TV_INPUT_ROW => return self.toggle_tv_input(),
+                    IDLE_OFF_SETTING => {
+                        self.subpage = Some(Subpage::IdleOff);
+                        let limit = self.preferences.idle_off_minutes;
+                        self.focus = Target::Choice(
+                            crate::idle::Limit::ALL
+                                .iter()
+                                .position(|known| *known == limit)
+                                .unwrap_or_default(),
+                        );
+                        self.scroll = 0.;
+                        self.animate_panel();
+                        return vec![];
+                    }
                     9 => {
                         self.reset_icon_cache = true;
                         return vec![];
@@ -5454,12 +5517,14 @@ impl State {
                     Some(
                         Subpage::SwitcherShortcut
                         | Subpage::QuickShortcut
-                        | Subpage::AdvancedShortcut,
+                        | Subpage::AdvancedShortcut
+                        | Subpage::LastSourceShortcut,
                     ) => {
                         let choices =
                             crate::web_settings::switcher_options(self.preferences.language);
                         if let Some((key, _)) = choices.get(index) {
                             let destination = match self.subpage {
+                                Some(Subpage::LastSourceShortcut) => Destination::LastSource,
                                 Some(Subpage::AdvancedShortcut) => Destination::Advanced,
                                 Some(Subpage::QuickShortcut) => Destination::Quick,
                                 _ => Destination::Switcher,
@@ -5481,6 +5546,12 @@ impl State {
                             self.saving_shortcut = true;
                         }
                         return effects;
+                    }
+                    Some(Subpage::IdleOff) => {
+                        let Some(&limit) = crate::idle::Limit::ALL.get(index) else {
+                            return vec![];
+                        };
+                        self.preferences.idle_off_minutes = limit;
                     }
                     Some(Subpage::WallpaperRotation) => {
                         let Some(choice) = crate::wallpaper_cycle::Interval::choices().nth(index)
@@ -5685,6 +5756,15 @@ impl State {
             && self.overlay.is_none()
             && self.moving.is_none()
             && !self.launching
+    }
+
+    /// The remote's last-source button, from Luma or over whatever else the TV shows.
+    pub fn last_source_button(&self, luma_in_front: bool) -> Vec<Effect> {
+        match (self.launching, luma_in_front) {
+            (true, _) => vec![],
+            (_, true) => vec![Effect::LastSource],
+            (_, false) => vec![Effect::SwapSource],
+        }
     }
 
     pub fn back(&mut self) -> Vec<Effect> {

@@ -17,7 +17,7 @@ fn convert(source: &PathBuf) -> Result<(), String> {
 
 fn main() {
     let sources: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
-    // Faces are independent, and the two CJK weights take nearly all of the time.
+    // Faces are independent, and a large one takes much longer than the rest.
     let failed = std::thread::scope(|scope| {
         let jobs: Vec<_> = sources
             .iter()

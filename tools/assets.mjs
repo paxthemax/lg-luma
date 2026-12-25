@@ -46,21 +46,22 @@ if (decoded.error || decoded.status !== 0) {
   });
 }
 await fs.rm(font);
-const cjk = path.join(source, 'fonts/noto-sans-sc.ttf');
-const hangul = path.join(source, 'fonts/noto-sans-kr.ttf');
+const symbols = path.join(source, 'fonts/noto-sans-symbols.ttf');
 const hebrew = path.join(source, 'fonts/noto-sans-hebrew.ttf');
 try {
-  await fs.access(cjk);
-  await fs.access(hangul);
   await fs.access(hebrew);
 } catch {
-  throw new Error(
-    'Prepare the bundled Chinese, Korean and Hebrew fonts with pnpm assets:fonts first.',
-  );
+  throw new Error('Prepare the bundled Hebrew font with pnpm assets:fonts first.');
 }
 const weights = spawnSync(
   'python3',
-  [path.join(import.meta.dirname, 'font-weights.py'), out, cjk, hangul, hebrew],
+  [
+    path.join(import.meta.dirname, 'font-weights.py'),
+    out,
+    symbols,
+    hebrew,
+    path.join(source, 'messages.json'),
+  ],
   {
     encoding: 'utf8',
   },
@@ -99,7 +100,10 @@ if (packed.error) throw packed.error;
 if (packed.status !== 0) throw new Error('Packing the fonts failed.');
 for (const face of faces) await fs.rm(face);
 await fs.copyFile(path.join(source, 'fonts/ofl.txt'), path.join(out, 'font-license.txt'));
-await fs.copyFile(path.join(source, 'fonts/noto-ofl.txt'), path.join(out, 'font-cjk-license.txt'));
+await fs.copyFile(
+  path.join(source, 'fonts/noto-ofl.txt'),
+  path.join(out, 'font-symbols-license.txt'),
+);
 await fs.copyFile(
   path.join(source, 'fonts/noto-hebrew-ofl.txt'),
   path.join(out, 'font-he-license.txt'),

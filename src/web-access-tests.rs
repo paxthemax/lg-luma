@@ -946,12 +946,31 @@ fn pairs_once_and_then_changes_settings() {
     assert_eq!(updated.switcher_clock, Some(true));
     service.acknowledge(revision);
 
+    assert_eq!(settings_reply["settings"]["idle_off_minutes"], 15);
+    let route = "/api/settings?change=idle_off_minutes";
+    let mut edit = legacy.clone();
+    edit.as_object_mut().unwrap().remove("idle_off_minutes");
+    assert_eq!(post(route, &cookie, &edit.to_string()).0, 422);
+    for invalid in [serde_json::Value::Null, "30".into(), 7.into()] {
+        edit["idle_off_minutes"] = invalid;
+        assert_eq!(post(route, &cookie, &edit.to_string()).0, 422);
+    }
+    edit["idle_off_minutes"] = 30.into();
+    assert_eq!(post(route, &cookie, &edit.to_string()).0, 200);
+    let Event::Settings(revision, updated) = next_event(&service) else {
+        panic!("expected another idle time")
+    };
+    assert_eq!(serde_json::json!(updated.idle_off_minutes), 30);
+    assert_eq!(updated.back_to_source, Some(false));
+    service.acknowledge(revision);
+
     // Both stale and older pages preserve the saved values on unrelated edits.
     for omitted in [false, true] {
         if omitted {
             legacy.as_object_mut().unwrap().remove("switcher_style");
             legacy.as_object_mut().unwrap().remove("switcher_clock");
             legacy.as_object_mut().unwrap().remove("back_to_source");
+            legacy.as_object_mut().unwrap().remove("idle_off_minutes");
         }
         let (status, _, body) = post("/api/settings", &cookie, &legacy.to_string());
         assert_eq!(status, 200);
@@ -959,6 +978,7 @@ fn pairs_once_and_then_changes_settings() {
         assert_eq!(reply["settings"]["switcher_style"], "cover_flow");
         assert_eq!(reply["settings"]["switcher_clock"], true);
         assert_eq!(reply["settings"]["back_to_source"], false);
+        assert_eq!(reply["settings"]["idle_off_minutes"], 30);
         assert!(service.receiver.try_recv().is_err());
     }
 

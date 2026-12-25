@@ -356,6 +356,7 @@ fn general_settings_follow_the_visible_order_for_remote_navigation() {
         13,
         crate::state::APP_SWITCHER_SETTING,
         crate::state::BACK_TO_SOURCE_SETTING,
+        crate::state::IDLE_OFF_SETTING,
         2,
     ] {
         assert_eq!(state.focus, Target::Setting(index));
@@ -2443,13 +2444,13 @@ fn language_selection_restores_its_parent_and_is_saved_with_preferences() {
 fn language_picker_round_trip_and_scroll_boundary_after_hungarian() {
     use crate::i18n::Language;
     let mut state = ready();
-    state.preferences.language = Language::Zh;
+    state.preferences.language = Language::He;
     state.preferences.reduced_motion = true;
     state.open(2);
     state.focus = Target::Setting(4);
     state.activate();
-    assert_eq!(state.focus, Target::Choice(Language::Zh.index()));
-    for _ in Language::De.index()..Language::Zh.index() {
+    assert_eq!(state.focus, Target::Choice(Language::He.index()));
+    for _ in Language::De.index()..Language::He.index() {
         state.navigate(Direction::Up);
     }
     assert_eq!(state.focus, Target::Choice(Language::De.index()));
@@ -5604,8 +5605,18 @@ fn remote_category_starts_with_setup_and_only_shows_a_plain_shortcut_when_runnin
         state.back();
         assert_eq!(state.focus, Target::Setting(crate::state::ADVANCED_ROW));
         state.navigate(Direction::Down);
+        assert_eq!(state.focus, Target::Setting(crate::state::LAST_SOURCE_ROW));
+        state.activate();
+        assert_eq!(
+            state.subpage,
+            Some(crate::state::Subpage::LastSourceShortcut)
+        );
+        state.back();
+        assert_eq!(state.focus, Target::Setting(crate::state::LAST_SOURCE_ROW));
+        state.navigate(Direction::Down);
     }
     assert_eq!(state.focus, Target::Choice(1));
+    state.navigate(Direction::Up);
     state.navigate(Direction::Up);
     state.navigate(Direction::Up);
     state.navigate(Direction::Up);
@@ -5648,11 +5659,15 @@ fn web_remote_browses_the_remote_overview_and_backs_out_with_or_without_full_con
         press(&mut s, "down");
         assert_eq!(s.focus, Target::Setting(crate::state::ADVANCED_ROW));
         press(&mut s, "down");
+        assert_eq!(s.focus, Target::Setting(crate::state::LAST_SOURCE_ROW));
+        press(&mut s, "down");
         assert_eq!(s.focus, Target::Choice(1));
         for key in ["ok", "right"] {
             press(&mut s, key);
             assert!(s.buttons.take(false).is_none());
         }
+        press(&mut s, "up");
+        assert_eq!(s.focus, Target::Setting(crate::state::LAST_SOURCE_ROW));
         press(&mut s, "up");
         assert_eq!(s.focus, Target::Setting(crate::state::ADVANCED_ROW));
         press(&mut s, "up");
@@ -5841,6 +5856,21 @@ fn switcher_binding_round_trips_between_remote_editors() {
     complete(&mut s, &mut preview, false); // Back skips first-run discovery.
     assert_eq!(s.focus, Target::Choice(1));
     s.navigate(Direction::Up);
+    assert_eq!(s.source_shortcut, "off");
+    s.activate();
+    assert_eq!(s.focus, Target::Choice(0));
+    s.focus = Target::Choice(
+        crate::web_settings::switcher_options(s.preferences.language)
+            .iter()
+            .position(|(key, _)| key == "red_double")
+            .unwrap(),
+    );
+    assert_eq!(s.activate(), vec![Effect::ButtonMapper(false)]);
+    complete(&mut s, &mut preview, false);
+    assert_eq!(s.source_shortcut, "red_double");
+    assert!(s.remote_page());
+    assert_eq!(s.focus, Target::Setting(crate::state::LAST_SOURCE_ROW));
+    s.navigate(Direction::Up);
     assert_eq!(s.advanced_shortcut, "off");
     s.activate();
     assert_eq!(s.focus, Target::Choice(0));
@@ -5907,6 +5937,16 @@ fn switcher_binding_round_trips_between_remote_editors() {
     assert_eq!(s.web_action("quick_off"), vec![Effect::ButtonMapper(true)]);
     complete(&mut s, &mut preview, true);
     assert_eq!(s.quick_shortcut, "off");
+    assert_eq!(
+        s.web_action("source_back_double"),
+        vec![Effect::ButtonMapper(true)]
+    );
+    complete(&mut s, &mut preview, true);
+    assert_eq!(s.source_notice, Some("shortcutConflict"));
+    assert_eq!(s.web_action("source_off"), vec![Effect::ButtonMapper(true)]);
+    complete(&mut s, &mut preview, true);
+    assert_eq!(s.source_shortcut, "off");
+    assert!(s.web_action("source_back_short").is_empty());
     assert!(s.web_action("switcher_back_short").is_empty());
     assert_eq!(
         s.web_action("switcher_off"),
@@ -5949,7 +5989,7 @@ fn shortcut_picker_ignores_failed_saves_and_replies_from_a_previous_visit() {
 }
 
 fn select_mapper_action(s: &mut State) {
-    for row in crate::state::REMOTE_SHORTCUT_ROW..=crate::state::ADVANCED_ROW {
+    for row in crate::state::REMOTE_SHORTCUT_ROW..=crate::state::LAST_SOURCE_ROW {
         if s.focus == Target::Setting(row) {
             s.navigate(Direction::Down);
         }

@@ -538,6 +538,14 @@ last one Luma opened itself. It acts on release, so holding Back still opens the
 also for existing preferences). The desktop preview only names the app. History and the launch are
 covered with recorded replies, not on a TV.
 
+**General → Turn off when idle** (`idle_off_minutes`, default 15, also for existing preferences; 0
+is Off) turns the TV off after that long without input. `src/idle.rs` counts from the last key,
+pointer movement, gamepad press or change from a paired device, and from Luma coming to the front.
+A minute early Luma shows a notice that stays; the press that cancels it does nothing else. When
+time is up, the platform worker asks the TV for its power state and foreground app, and calls
+`tvpower/power/powerOff` only if the TV is on and shows Luma or LG's screen saver. Any other answer,
+or a failed read, leaves the TV on until Luma is used again. Updates in progress count as input.
+
 Backspace deletes while editing. Native Back uses SDL's webOS-specific keycode. Back dismisses
 the keyboard first; Weather Location then returns to its parent Location row, HDMI choices to
 that HDMI row, and the Background gallery to Background in the sidebar. Back from the sidebar
@@ -1182,7 +1190,7 @@ such as Hulu, Joyn and Plex closer to the visual weight of Apple TV, YouTube, Da
 Asset generation turns each static TTF into a glyph pack (`font-*.glyphs`, written by
 `glyph-pack/`): sorted characters, their advances, and outlines in blocks of 32 glyphs, each block
 its own Zstandard frame. The app maps the file read-only and inflates one block at a time, so an
-open font costs page cache rather than heap, including the Chinese and Korean faces. The packer
+open font costs page cache rather than heap. The packer
 replays every outline and refuses a font it cannot store exactly, or one with kerning, which none
 of the packaged faces have. Layout and rendering read advances from the same packs.
 
@@ -1191,8 +1199,9 @@ in static GPU buffers, independent of position/color, avoiding a draw call per l
 physical pixels before computing metrics, wrapping and outline scaling; the effective logical
 size keys the run cache, including across drawable-density changes. Rounding down preserves
 the view's fitted text bounds; optical-font selection remains unchanged. `LUMA_FONT_SIZE_SNAP=0`
-restores fractional sizes for comparison; diagnostics expose `font_size_snapping`. CJK fonts open
-only when needed. There are no glyph bitmap atlases or full-font mesh exports.
+restores fractional sizes for comparison; diagnostics expose `font_size_snapping`. The symbol and
+Hebrew fonts open only when needed. Chinese, Japanese and Korean have no font: an app or input name
+in those scripts shows boxes. There are no glyph bitmap atlases or full-font mesh exports.
 
 The vector compiler writes meshes in the layout the GPU reads (`LUMAVEC3`): 24-byte vertices with
 float positions, a 1/8192-step antialiasing offset and 16-bit colour channels, then 16-bit indices.
@@ -1675,8 +1684,7 @@ Removing a city clears its cache. The `.weather.json` sidecar uses Unix-seconds 
 Mock servers accept only literal loopback HTTP origins and are refused in TV builds.
 
 `assets/messages.json` supplies Bulgarian, Catalan, Czech, Dutch, English, French, German, Hebrew,
-Hungarian, Italian, Polish, Portuguese (Brazil), Russian, Simplified Chinese, Spanish, Swedish,
-Traditional Chinese, Turkish, Ukrainian and Vietnamese, including locale formatting and weather labels. App/device
+Hungarian, Italian, Polish, Portuguese (Brazil), Russian, Spanish, Swedish, Turkish, Ukrainian and Vietnamese, including locale formatting and weather labels. App/device
 names and saved city names remain real data. No geolocation,
 runtime font/translation services or telemetry are used. Weather attribution: Open-Meteo,
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
@@ -1775,7 +1783,7 @@ prerelease than the pinned `.5` library, not a full Luma compatibility guarantee
 
 Rust behavior tests cover navigation, preferences, localization, rendering geometry and weather
 state without a TV. `tests/` scripts exercise actual desktop framebuffers and mock HTTP responses
-for navigation, persistence, pointer input, translations/CJK, weather limits/cache/races and
+for navigation, persistence, pointer input, translations/Hebrew, weather limits/cache/races and
 profiling. They contact no live weather APIs or television. On Linux:
 
 ```sh
@@ -2154,15 +2162,18 @@ The TV needs only Luma. The helper also accepts `shortcut-setting diagnose`, `pa
 a single runtime backup recorded by Luma.
 
 The TV and paired **Settings → Remote** panels show **Open Luma with**, **Open App Switcher with**,
-**Open Quick Settings with** and **Open Advanced Settings with** only while the built-in mapper
-is running. On the TV, OK or a click returns to the originating row once the mapper confirms the
+**Open Quick Settings with**, **Open Advanced Settings with** and **Go to last source with** only
+while the built-in mapper is running. On the TV, OK or a click returns to the originating row once the mapper confirms the
 save. Conflicts leave the picker open. Status reads, paired edits and replies from an earlier visit
 must not close the current picker.
 
 The overlay pickers edit separate `launch_app` actions with `params: {"lumaSwitcher":true}`,
-`params: {"lumaQuickSettings":true}` or `params: {"lumaAdvancedSettings":true}`.
+`params: {"lumaQuickSettings":true}`, `params: {"lumaAdvancedSettings":true}` or
+`params: {"lumaLastSource":true}`. The last one draws nothing: Luma opens the newest entry of the
+system history that is not in front, and never raises its window. When Luma was not running, that
+process ends right after the launch.
 The helper checks the previous binding and rejects occupied gestures before saving.
-Quick and Advanced Settings default to Off. All three overlay pickers offer Settings
+Quick and Advanced Settings and the last source default to Off. All four pickers offer Settings
 and Inputs (`code_241`). Single Back stays reserved for navigation.
 For **Open Luma with**, both interfaces use the same button list and call
 `luma-helper shortcut-setting status|off|BUTTON` through Homebrew Channel. This setting

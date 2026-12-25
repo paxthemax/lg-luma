@@ -20,6 +20,7 @@ mod glass_backdrop;
 #[cfg(any(test, all(feature = "webos", target_os = "linux", target_arch = "arm")))]
 mod helper_lifecycle;
 mod i18n;
+mod idle;
 #[path = "input-refresh.rs"]
 mod input_refresh;
 mod keyboard_devices;
@@ -82,7 +83,7 @@ use state::{Direction, Effect, Overlay, State, Target};
 use std::{
     collections::VecDeque,
     path::PathBuf,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use time::OffsetDateTime;
 
@@ -383,7 +384,7 @@ fn last_source_opened(state: &mut State, webos: bool, result: Result<Option<Stri
     let language = state.preferences.language;
     match result {
         Ok(Some(id)) if webos => {
-            eprintln!("Luma Back: returned to {id}");
+            eprintln!("Luma last source: opened {id}");
             state.notice = None;
             state.dirty = true;
         }
@@ -393,7 +394,7 @@ fn last_source_opened(state: &mut State, webos: bool, result: Result<Option<Stri
         }
         Ok(None) => state.notify(language.t("noLastSource")),
         Err(error) => {
-            eprintln!("Luma Back: {error}");
+            eprintln!("Luma last source: {error}");
             state.notify(language.t("appOpenError"));
         }
     }
@@ -503,8 +504,17 @@ impl EffectServices<'_> {
                 }
                 Effect::LastSource => {
                     state.launching = true;
-                    self.platform
-                        .send(Request::LastSource(state.last_source.clone()));
+                    self.platform.send(Request::LastSource {
+                        known: state.last_source.clone(),
+                        luma_in_front: true,
+                    });
+                }
+                Effect::SwapSource => {
+                    state.launching = true;
+                    self.platform.send(Request::LastSource {
+                        known: state.last_source.clone(),
+                        luma_in_front: false,
+                    });
                 }
                 Effect::FireWebhook(tile) => self.webhook.send(tile),
                 Effect::UpdateDownload(release) => {
@@ -711,6 +721,8 @@ fn web_catalog(
             quick_notice: state.quick_notice.unwrap_or_default().into(),
             advanced: state.advanced_shortcut.clone(),
             advanced_notice: state.advanced_notice.unwrap_or_default().into(),
+            source: state.source_shortcut.clone(),
+            source_notice: state.source_notice.unwrap_or_default().into(),
             tv_input: web_settings::TvInputStatus::of(state.tv_input),
         },
         widgets: web_settings::WebWidget::all(&state.preferences),
@@ -1088,6 +1100,32 @@ fn next_prewarm(
     prewarm.pop()
 }
 
+/// Something a person does with the remote, a keyboard, a mouse or a gamepad, whose buttons
+/// arrive here as keys.
+fn is_input(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::KeyDown { .. }
+            | Event::KeyUp { .. }
+            | Event::TextInput { .. }
+            | Event::MouseMotion { .. }
+            | Event::MouseButtonDown { .. }
+            | Event::MouseWheel { .. }
+    )
+}
+
+/// Luma comes to the front.
+fn is_arrival(event: &Event, lifecycle: Option<u32>) -> bool {
+    match event {
+        Event::User { type_, .. } => Some(*type_) == lifecycle,
+        Event::Window { win_event, .. } => matches!(win_event, WindowEvent::FocusGained),
+        _ => false,
+    }
+}
+
+/// Lifecycle event: the remote's last-source button.
+const LAST_SOURCE_EVENT: i32 = 6;
+
 #[cfg(all(feature = "webos", target_os = "linux", target_arch = "arm"))]
 fn lifecycle_sender(
     sender: sdl2::event::EventSender,
@@ -1100,6 +1138,7 @@ fn lifecycle_sender(
             platform::Lifecycle::Switcher(switcher::Destination::Switcher) => 3,
             platform::Lifecycle::Switcher(switcher::Destination::Quick) => 4,
             platform::Lifecycle::Switcher(switcher::Destination::Advanced) => 5,
+            platform::Lifecycle::Switcher(switcher::Destination::LastSource) => LAST_SOURCE_EVENT,
         };
         let _ = sender.push_event(Event::User {
             timestamp: 0,
@@ -1155,6 +1194,9 @@ fn run() -> Result<(), String> {
     };
     if !webos && std::path::Path::new("/etc/starfish-release").exists() {
         return Err("This desktop build cannot run on a TV. Build with --features webos.".into());
+    }
+    if webos && options.switcher == Some(switcher::Destination::LastSource) {
+        return platform::last_source(None, false).map(drop);
     }
     if webos {
         // Explicit overlays need their own surface even when Home owns the launcher.
@@ -1282,6 +1324,9 @@ fn run() -> Result<(), String> {
         let exit = switcher::cold(&sdl, &mut events, &root, session)?;
         if settings.apply(&mut initial_preferences) {
             storage::save(&preferences_path, &initial_preferences)?;
+        }
+        if webos && exit == switcher::Exit::LastSource {
+            return platform::last_source(None, false).map(drop);
         }
         if exit != switcher::Exit::Launcher {
             return Ok(());
@@ -1670,6 +1715,7 @@ fn run() -> Result<(), String> {
     // Whether a staged Home's relaunch reached the front; see platform::ForegroundCheck.
     let mut foreground = platform::ForegroundCheck::default();
     let mut focused = !start_hidden;
+    let mut idle = idle::Timer::new(Instant::now(), SystemTime::now());
     let mut pointer_motion = PointerMotion::default();
     pointer_motion.reset();
     let mut press: Option<Press> = None;
@@ -1834,6 +1880,16 @@ fn run() -> Result<(), String> {
         while let Some((event, grant)) = web_access_service.next_event() {
             let luma_active = focused && visible;
             let whole = state.whole_tv_ready();
+            // Looking at the page is not input; doing something on it is.
+            if !matches!(
+                event,
+                web_access::Event::Preview { .. }
+                    | web_access::Event::AppSheet { .. }
+                    | web_access::Event::LuaSnapshot(..)
+            ) {
+                idle.touch(Instant::now());
+                state.end_idle_warning();
+            }
             let send_tv = |command| {
                 if let Some(owner) = &grant {
                     tv_remote_service.send(command, Some(owner.clone()));
@@ -2227,6 +2283,25 @@ fn run() -> Result<(), String> {
         );
         state.dirty |= lua_widgets.tick(&mut state, now, page_visible, widget_network);
         sync_press(&mut press, &mut state);
+        if state.update_busy() {
+            idle.touch(Instant::now());
+        }
+        match idle.step(
+            state.preferences.idle_off_minutes,
+            Instant::now(),
+            SystemTime::now(),
+        ) {
+            Some(idle::Step::Warn) if focused && visible => state.warn_idle(),
+            Some(idle::Step::TurnOff) => {
+                state.end_idle_warning();
+                platform.send(Request::IdleOff(if options.webos_home {
+                    platform::home_id()
+                } else {
+                    platform::APP_ID
+                }));
+            }
+            _ => {}
+        }
         if std::mem::take(&mut state.update_check_requested) {
             if let Some(version) = &options.test_update_version {
                 state.update_response(Ok(
@@ -2346,12 +2421,19 @@ fn run() -> Result<(), String> {
                 }?;
                 damage_tracker = damage::Tracker::default();
                 state.dirty = true;
+                // The switcher kept its input to itself.
+                idle.touch(Instant::now());
                 if settings.apply(&mut state.preferences) {
                     running &= services.apply([Effect::Save], &mut state);
                 }
                 let event = match result {
                     switcher::Exit::Quit => Event::Quit { timestamp: 0 },
                     switcher::Exit::Dismiss => continue,
+                    switcher::Exit::LastSource => {
+                        running &= services
+                            .apply(state.last_source_button(focused && visible), &mut state);
+                        continue;
+                    }
                     switcher::Exit::Launched(id) => {
                         let effects = state.record_app_launch(&id);
                         running &= services.apply(effects, &mut state);
@@ -2413,6 +2495,15 @@ fn run() -> Result<(), String> {
                 ) {
                     gamepads.reset();
                     input_events.retain(|(_, controller)| !controller);
+                }
+            }
+            if is_input(&event) || is_arrival(&event, lifecycle_event) {
+                let warned = idle.touch(Instant::now()) && state.idle_warning;
+                state.end_idle_warning();
+                // The press that keeps the TV on does nothing else.
+                if warned && matches!(event, Event::KeyDown { .. } | Event::MouseButtonDown { .. })
+                {
+                    continue;
                 }
             }
             // Window-entry pointer events can arrive after a slow first upload.
@@ -2496,6 +2587,9 @@ fn run() -> Result<(), String> {
                         refresh_tv_clock = true;
                     } else if code == 2 {
                         running = false;
+                    } else if code == LAST_SOURCE_EVENT {
+                        // Luma stays where it is: raising its window would flash over the picture.
+                        pending = state.last_source_button(focused && visible);
                     }
                 }
                 Event::Window {

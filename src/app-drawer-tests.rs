@@ -382,6 +382,7 @@ fn general_groups_drawer_settings_in_a_submenu() {
             13,
             crate::state::APP_SWITCHER_SETTING,
             crate::state::BACK_TO_SOURCE_SETTING,
+            crate::state::IDLE_OFF_SETTING,
             2
         ]
     );

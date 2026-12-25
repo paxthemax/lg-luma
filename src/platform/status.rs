@@ -42,11 +42,7 @@ impl Status {
             json!({"keys":["modelName", "firmwareVersion"]}),
         )
         .unwrap_or_default();
-        let foreground = get(
-            "luna://com.webos.applicationManager/getForegroundAppInfo",
-            json!({}),
-        )
-        .unwrap_or_default();
+        let foreground = get(super::FOREGROUND, json!({})).unwrap_or_default();
         let source = foreground["appId"]
             .as_str()
             .and_then(super::physical_port)

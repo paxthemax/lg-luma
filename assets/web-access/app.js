@@ -1173,6 +1173,7 @@ function buttonMapperSection() {
       rows.push(switcherSection('switcher', 'remoteSwitcher'));
       rows.push(switcherSection('quick', 'remoteQuick'));
       rows.push(switcherSection('advanced', 'remoteAdvanced'));
+      rows.push(switcherSection('source', 'remoteLastSource'));
     }
   }
   if (panel.message) {
@@ -1568,7 +1569,11 @@ setInterval(() => {
         // A poll can finish after a mapper action or another settings request.
         if (mapperPending || state !== before) return;
         // Replacing a focused native picker closes its menu mid-selection.
-        if (['shortcut', 'switcher', 'quick', 'advanced'].includes(document.activeElement?.name))
+        if (
+          ['shortcut', 'switcher', 'quick', 'advanced', 'source'].includes(
+            document.activeElement?.name,
+          )
+        )
           return;
         const panel = state.system?.button_mapper;
         const shortcutChanged =
@@ -1579,6 +1584,8 @@ setInterval(() => {
             state.system.quick_notice !== result.system.quick_notice ||
             state.system.advanced !== result.system.advanced ||
             state.system.advanced_notice !== result.system.advanced_notice ||
+            state.system.source !== result.system.source ||
+            state.system.source_notice !== result.system.source_notice ||
             state.system.switcher_notice !== result.system.switcher_notice);
         if (
           panel &&
@@ -3453,6 +3460,7 @@ function sections() {
       group(
         null,
         toggleRow('back_to_source', l.backToSource),
+        choiceRow('idle_off_minutes', l.idleOff),
         toggleRow('reduced_motion', l.reducedMotion),
       ),
     ],
@@ -3617,6 +3625,7 @@ function changeMany(values) {
         'switcher_style',
         'switcher_clock',
         'back_to_source',
+        'idle_off_minutes',
       ].includes(key);
       const route = explicit ? `api/settings?change=${key}` : 'api/settings';
       const result = await call(route, next);

@@ -1,4 +1,4 @@
-//! Bundled translations, including Simplified and Traditional Chinese.
+//! Bundled translations.
 use serde::{Deserialize, Deserializer, Serialize};
 use time::OffsetDateTime;
 
@@ -6,8 +6,6 @@ include!("catalog_hash.rs");
 include!(concat!(env!("OUT_DIR"), "/catalog.rs"));
 /// Every key and message, addressed by the packed spans in the generated tables.
 static TEXT: &str = include_str!(concat!(env!("OUT_DIR"), "/catalog.txt"));
-
-const CHINESE_WEEKDAYS: [&str; 7] = ["一", "二", "三", "四", "五", "六", "日"];
 
 fn span(packed: u32) -> &'static str {
     let start = (packed >> 12) as usize;
@@ -40,9 +38,6 @@ pub enum Language {
     #[default]
     En,
     De,
-    Zh,
-    #[serde(rename = "zh-tw", alias = "zh-TW", alias = "zh-Hant")]
-    ZhTw,
     Es,
     Pt,
     It,
@@ -61,7 +56,7 @@ pub enum Language {
     He,
 }
 impl Language {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 18] = [
         Self::Ca,
         Self::De,
         Self::En,
@@ -80,15 +75,11 @@ impl Language {
         Self::Ru,
         Self::Uk,
         Self::He,
-        Self::Zh,
-        Self::ZhTw,
     ];
     pub fn code(self) -> &'static str {
         match self {
             Self::En => "en",
             Self::De => "de",
-            Self::Zh => "zh",
-            Self::ZhTw => "zh-tw",
             Self::Es => "es",
             Self::Pt => "pt",
             Self::It => "it",
@@ -111,8 +102,6 @@ impl Language {
         match self {
             Self::En => "English",
             Self::De => "Deutsch",
-            Self::Zh => "简体中文",
-            Self::ZhTw => "繁體中文",
             Self::Es => "Español",
             Self::Pt => "Português (Brasil)",
             Self::It => "Italiano",
@@ -140,14 +129,6 @@ impl Language {
             .iter()
             .position(|language| *language == self)
             .unwrap()
-    }
-    /// Open-Meteo geocoding exposes one Chinese locale, not a script-specific variant.
-    pub fn geocoding_code(self) -> &'static str {
-        if self == Self::ZhTw {
-            "zh"
-        } else {
-            self.code()
-        }
     }
     /// The message in this language, else in English; an unknown key stands for itself.
     pub fn t(self, key: &str) -> &str {
@@ -269,12 +250,6 @@ impl Language {
                 ][month]
             )
             .to_uppercase(),
-            Self::Zh | Self::ZhTw => format!(
-                "{}月{}日星期{}",
-                now.month() as u8,
-                now.day(),
-                CHINESE_WEEKDAYS[weekday]
-            ),
             Self::Es => format!(
                 "{}, {} de {}",
                 [
@@ -679,7 +654,6 @@ impl Language {
         let weekday = match self {
             Self::En => ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
             Self::De => ["Mo.", "Di.", "Mi.", "Do.", "Fr.", "Sa.", "So."],
-            Self::Zh | Self::ZhTw => CHINESE_WEEKDAYS,
             Self::Es => ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"],
             Self::Pt => ["seg.", "ter.", "qua.", "qui.", "sex.", "sáb.", "dom."],
             Self::It => ["lun", "mar", "mer", "gio", "ven", "sab", "dom"],
@@ -712,8 +686,6 @@ impl Language {
                 "Jan.", "Feb.", "März", "Apr.", "Mai", "Juni", "Juli", "Aug.", "Sept.", "Okt.",
                 "Nov.", "Dez.",
             ],
-            Self::Zh => return format!("{month}月{day}日周{weekday}"),
-            Self::ZhTw => return format!("{month}月{day}日週{weekday}"),
             Self::Es => [
                 "ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sept", "oct", "nov", "dic",
             ],
@@ -826,12 +798,6 @@ impl Language {
         if self == Self::Tr {
             let period = if now.hour() >= 12 { "ÖS" } else { "ÖÖ" };
             format!("{period} {hour}:{:02}", now.minute())
-        } else if matches!(self, Self::Zh | Self::ZhTw) {
-            format!(
-                "{}{hour}:{:02}",
-                if now.hour() >= 12 { "下午" } else { "上午" },
-                now.minute()
-            )
         } else {
             let period = match (self, now.hour() >= 12) {
                 (Self::Ca, false) => "a. m.",
@@ -865,55 +831,14 @@ pub fn deserialize_language<'de, D: Deserializer<'de>>(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn traditional_chinese_follows_simplified_and_preserves_locale_preferences() {
-        use super::Language;
-        assert_eq!(Language::ALL[Language::Zh.index() + 1], Language::ZhTw);
-        assert_eq!(Language::ZhTw.name(), "繁體中文");
-        assert_eq!(Language::ZhTw.code(), "zh-tw");
-        assert_eq!(Language::ZhTw.geocoding_code(), "zh");
-        for code in ["zh-tw", "zh-TW", "zh-Hant"] {
-            let preferences: crate::model::Preferences =
-                serde_json::from_value(serde_json::json!({"language": code})).unwrap();
-            assert_eq!(preferences.language, Language::ZhTw);
-            assert_eq!(
-                serde_json::to_value(&preferences).unwrap()["language"],
-                "zh-tw"
-            );
-        }
-        let now = time::OffsetDateTime::parse(
-            "2026-10-21T20:41:00Z",
-            &time::format_description::well_known::Rfc3339,
-        )
-        .unwrap();
-        assert_eq!(Language::ZhTw.date(now), "10月21日星期三");
-        assert_eq!(Language::ZhTw.clock(now, false, false), "下午8:41");
-        assert_eq!(Language::ZhTw.clock(now, false, true), "下午8:41:00");
-        assert_eq!(Language::ZhTw.greeting(20, "小明"), "小明，晚安。");
-    }
-
-    #[test]
-    fn bundled_cjk_font_covers_every_traditional_chinese_message() {
-        let bytes = std::fs::read(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/assets/fonts/noto-sans-sc.ttf"
-        ))
-        .unwrap();
-        let font = luma_glyph_pack::pack(&bytes)
-            .and_then(|pack| luma_glyph_pack::Font::new(luma_glyph_pack::Bytes::Owned(pack)))
+    fn a_saved_language_that_is_gone_falls_back_to_english_alone() {
+        for code in ["zh", "zh-tw", "zh-TW", "zh-Hant"] {
+            let preferences: crate::model::Preferences = serde_json::from_value(
+                serde_json::json!({"language": code, "back_to_source": false}),
+            )
             .unwrap();
-        let extra = "繁體中文一二三四五六日月星期上午下午";
-        for character in source()
-            .values()
-            .flat_map(|entry| entry["zh-tw"].chars())
-            .chain(extra.chars())
-        {
-            if ('\u{3000}'..='\u{9fff}').contains(&character) {
-                assert_ne!(
-                    font.glyph(character),
-                    0,
-                    "Missing Traditional Chinese glyph {character}"
-                );
-            }
+            assert_eq!(preferences.language, Language::En);
+            assert!(!preferences.back_to_source);
         }
     }
 
@@ -924,7 +849,6 @@ mod tests {
             let name = match language {
                 super::Language::En => "English",
                 super::Language::De => "German",
-                super::Language::Zh | super::Language::ZhTw => "Simplified / Traditional Chinese",
                 super::Language::Es => "Spanish",
                 super::Language::Pt => "Portuguese (Brazil)",
                 super::Language::It => "Italian",
@@ -1026,10 +950,6 @@ mod tests {
             "Netflix adicionado aos favoritos."
         );
         assert_eq!(
-            Language::Zh.format("hidden", &[("count", "3")]),
-            "已隐藏（3）"
-        );
-        assert_eq!(
             Language::Ru.format("favoriteAdded", &[("app", "Netflix")]),
             "Netflix: добавлено в избранное."
         );
@@ -1085,7 +1005,6 @@ mod tests {
             Language::Es.greeting(2, "Ana"),
             "Qué bueno verte de nuevo, Ana."
         );
-        assert_eq!(Language::Zh.greeting(20, "小明"), "小明，晚上好。");
     }
 
     #[test]
@@ -1098,7 +1017,7 @@ mod tests {
             assert_ne!(language.greeting(4, ""), language.greeting(5, ""));
             assert!(language.greeting(2, "Ana").contains("Ana"));
             for name in ["", "Ana"] {
-                assert!(!language.greeting(2, name).ends_with(['?', '？']));
+                assert!(!language.greeting(2, name).ends_with('?'));
             }
         }
     }
@@ -1112,7 +1031,6 @@ mod tests {
         assert_eq!(Language::De.date(now), "MITTWOCH, 21. OKTOBER");
         assert_eq!(Language::Es.date(now), "MIÉRCOLES, 21 DE OCTUBRE");
         assert_eq!(Language::Pt.date(now), "QUARTA-FEIRA, 21 DE OUTUBRO");
-        assert_eq!(Language::Zh.date(now), "10月21日星期三");
         assert_eq!(Language::Ru.date(now), "СРЕДА, 21 ОКТЯБРЯ");
         assert_eq!(Language::Ru.clock(now, true, false), "20:41");
         assert_eq!(Language::Pl.date(now), "ŚRODA, 21 PAŹDZIERNIKA");
@@ -1137,8 +1055,6 @@ mod tests {
             Language::Uk.clock(now.replace_hour(8).unwrap(), false, false),
             "8:41 дп"
         );
-        assert_eq!(Language::Zh.clock(now, false, false), "下午8:41");
-        assert_eq!(Language::Zh.clock(now, false, true), "下午8:41:00");
         assert_eq!(Language::En.clock(now, true, false), "20:41");
         assert_eq!(Language::En.clock(now, true, true), "20:41:00");
         assert_eq!(Language::En.clock(now, false, true), "8:41:00 PM");
@@ -1160,8 +1076,6 @@ mod tests {
             let expected = match language {
                 Language::En => "Thu, Oct 22",
                 Language::De => "Do., 22. Okt.",
-                Language::Zh => "10月22日周四",
-                Language::ZhTw => "10月22日週四",
                 Language::Es => "jue, 22 oct",
                 Language::Pt => "qui., 22 de out.",
                 Language::It => "gio 22 ott",
@@ -1315,47 +1229,10 @@ mod tests {
     }
 
     #[test]
-    fn bundled_fallback_font_covers_every_bulgarian_message_and_date() {
-        let bytes = std::fs::read(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/assets/fonts/noto-sans-sc.ttf"
-        ))
-        .unwrap();
-        let font = luma_glyph_pack::pack(&bytes)
-            .and_then(|pack| luma_glyph_pack::Font::new(luma_glyph_pack::Bytes::Owned(pack)))
-            .unwrap();
-        let start = OffsetDateTime::parse(
-            "2026-01-01T09:05:00+02:00",
-            &time::format_description::well_known::Rfc3339,
-        )
-        .unwrap();
-        let mut text: String = source()
-            .values()
-            .map(|entry| entry["bg"].as_str())
-            .collect();
-        for day in 0..365 {
-            text.push_str(&Language::Bg.date(start + time::Duration::days(day)));
-        }
-        for hour in [9, 21] {
-            text.push_str(&Language::Bg.clock(start.replace_hour(hour).unwrap(), false, true));
-        }
-        text.push_str(Language::Bg.name());
-        // Inter ships as WOFF2 and covers Cyrillic; anything it lacks falls back to
-        // this font's bundled subset (code points below U+A000), which must cover it.
-        for character in text.chars().filter(|character| !character.is_ascii()) {
-            assert_ne!(
-                font.glyph(character),
-                0,
-                "Missing Bulgarian glyph {character}"
-            );
-        }
-    }
-
-    #[test]
     fn turkish_preserves_dotted_and_dotless_i_and_prefixes_the_period() {
         let tr = Language::Tr;
         assert_eq!(tr.name(), "Türkçe");
-        assert_eq!(tr.geocoding_code(), "tr");
+        assert_eq!(tr.code(), "tr");
         assert_eq!(tr.greeting(18, "Işıl"), "İyi akşamlar, Işıl.");
         assert_eq!(
             tr.format("favoriteAdded", &[("app", "YouTube")]),

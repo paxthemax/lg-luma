@@ -30,6 +30,7 @@ pub struct Settings {
     pub ui_sounds: bool,
     /// Older pages omit this switch, like the two above.
     pub back_to_source: Option<bool>,
+    pub idle_off_minutes: Option<crate::idle::Limit>,
     /// Older paired pages omit this switch. Only explicit edits may change it.
     #[serde(default)]
     pub show_whats_new: Option<bool>,
@@ -79,6 +80,7 @@ impl Settings {
             switcher_clock: Some(preferences.switcher_clock),
             ui_sounds: preferences.ui_sounds,
             back_to_source: Some(preferences.back_to_source),
+            idle_off_minutes: Some(preferences.idle_off_minutes),
             show_whats_new: Some(preferences.show_whats_new),
             update_notifications: Some(preferences.update_notifications),
             show_date: preferences.show_date,
@@ -355,6 +357,8 @@ pub struct SystemStatus {
     pub quick_notice: String,
     pub advanced: String,
     pub advanced_notice: String,
+    pub source: String,
+    pub source_notice: String,
     pub button_mapper: serde_json::Value,
 }
 
@@ -610,6 +614,7 @@ const LABELS: &[(&str, &str)] = &[
     ("reducedMotion", "reducedMotion"),
     ("uiSounds", "uiSounds"),
     ("backToSource", "backToSource"),
+    ("idleOff", "idleOff"),
     ("greeting", "greeting"),
     ("add", "webWidgetAdd"),
     ("addWidget", "addWidget"),
@@ -644,6 +649,7 @@ const LABELS: &[(&str, &str)] = &[
     ("remoteSwitcher", "remoteSwitcher"),
     ("remoteQuick", "remoteQuick"),
     ("remoteAdvanced", "remoteAdvanced"),
+    ("remoteLastSource", "remoteLastSource"),
     ("advancedSettings", "whatsNewAdvanced"),
     ("quickSettings", "whatsNewQuick"),
     ("pleaseWait", "pleaseWait"),
@@ -733,6 +739,7 @@ pub fn listing(settings: &Settings, catalog: &Catalog) -> serde_json::Value {
         "wallpaper_rotation": crate::wallpaper_cycle::Interval::choices()
             .map(|interval| choice(interval, &interval.map_or_else(|| t("stateOff").to_owned(), |i| i.label(language))))
             .collect::<Vec<_>>(),
+        "idle_off_minutes": crate::idle::Limit::ALL.map(|limit| choice(limit, &limit.label(language))),
         "wallpaper_cycle": [
             {"value":true,"label":t("stateOn")},
             {"value":false,"label":t("stateOff")}
@@ -877,6 +884,10 @@ fn paired_shortcuts_use_the_tv_options_and_stay_out_of_preferences() {
             assert_eq!(
                 listing["labels"]["remoteAdvanced"],
                 language.t("remoteAdvanced")
+            );
+            assert_eq!(
+                listing["labels"]["remoteLastSource"],
+                language.t("remoteLastSource")
             );
             assert_eq!(
                 listing["labels"]["advancedSettings"],

@@ -75,7 +75,7 @@ TV-only implementation as complete. Preserve intentional privacy/security exclus
 pairing codes, device credentials and Guest Wi-Fi secrets) and document any TV-only exceptions.
 
 Vector icon/logo assets are standalone SVGs compiled to `.lvec` at build time. Font outlines
-are tessellated only as needed; text runs use bounded GPU caches, lazy CJK and no glyph bitmap
+are tessellated only as needed; text runs use bounded GPU caches, lazy symbol and Hebrew fonts and no glyph bitmap
 atlas. Text AA prefers MSAA of intact outlines, with a narrow fringe fallback; keep physical
 origin/baseline snapping and logical 1920×1080 layout. Screenshots use a fixed 1920×1080 target.
 Profiles count presentations; ordinary `--frames` is event-loop iterations.

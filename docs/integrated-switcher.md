@@ -21,6 +21,9 @@ Choose **Open Quick Settings with** to bind a separate gesture, such as **Settin
 It starts off. A direct launch with `{"lumaQuickSettings":true}` opens the input list and TV
 controls. **Open Advanced Settings with** also starts off. Assign a free gesture to open Picture.
 
+**Go to last source with** binds a button that swaps the last two apps or inputs without opening
+anything of Luma's. It starts off, and `{"lumaLastSource":true}` does the same from SSH.
+
 When a shortcut, launch parameter or paired remote opens a panel directly, **Back** from that
 panel dismisses the overlay. You won’t step through panels you skipped. If you open Quick Settings
 directly and then navigate into Advanced, Back returns to Quick Settings first.

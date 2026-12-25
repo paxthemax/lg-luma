@@ -1,4 +1,5 @@
 """Freeze the bundled variable fonts at the weights Luma draws, one static face each."""
+import json
 import sys
 from pathlib import Path
 from fontTools.ttLib import TTFont
@@ -22,13 +23,6 @@ for weight in (350, 400, 450, 500, 550, 600, 650, 800):
     values = {"wght": weight} if "wght" in axes else {}
     instance = instantiateVariableFont(font, values, inplace=False) if axes else font
     save_face(instance, directory / f"font-{weight}.ttf")
-
-
-def is_hangul(codepoint):
-    # Keep in sync with is_hangul() in src/font.rs, which routes these to font-kr.
-    return (0x1100 <= codepoint <= 0x11FF or 0x3130 <= codepoint <= 0x318F
-            or 0xA960 <= codepoint <= 0xA97F or 0xAC00 <= codepoint <= 0xD7A3
-            or 0xD7B0 <= codepoint <= 0xD7FF)
 
 
 def is_hebrew(codepoint):
@@ -57,10 +51,17 @@ def fallback(path, keep, family, prefix):
         save_face(instance, directory / f"{prefix}-{weight}.ttf")
 
 
-fallback(sys.argv[2],
-         lambda cp: cp < 0xA000 or 0xF900 <= cp <= 0xFAFF or 0xFF00 <= cp <= 0xFFEF,
-         "Luma CJK", "font-cjk")
-# Noto Sans SC carries no Hangul syllables; Korean comes from Noto Sans KR.
-fallback(sys.argv[3], is_hangul, "Luma KR", "font-kr")
+# Symbols Inter lacks, from tools/font-symbols.py.
+fallback(sys.argv[2], lambda codepoint: True, "Luma Symbols", "font-symbols")
 # Inter has no Hebrew; Hebrew comes from Noto Sans Hebrew.
-fallback(sys.argv[4], is_hebrew, "Luma HE", "font-he")
+fallback(sys.argv[3], is_hebrew, "Luma HE", "font-he")
+
+# A character no face draws would show as a box on the TV.
+drawn = set(font.getBestCmap())
+for path in sys.argv[2:4]:
+    drawn |= set(TTFont(path).getBestCmap())
+missing = {character for texts in json.loads(Path(sys.argv[4]).read_text()).values()
+           for text in texts.values() for character in text
+           if ord(character) >= 0x20 and ord(character) not in drawn}
+if missing:
+    sys.exit(f"No bundled font draws {' '.join(sorted(missing))}, used in messages.json.")

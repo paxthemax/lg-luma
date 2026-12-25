@@ -15,25 +15,12 @@ use std::{cell::OnceCell, path::PathBuf, rc::Rc};
 /// The weights Luma draws, in face order.
 const WEIGHTS: [u16; 8] = [350, 400, 450, 500, 550, 600, 650, 800];
 /// Fallbacks for scripts Inter lacks, each in regular and medium.
-const FALLBACKS: [&str; 3] = ["cjk", "kr", "he"];
+const FALLBACKS: [&str; 2] = ["symbols", "he"];
 const FACES: usize = WEIGHTS.len() + 2 * FALLBACKS.len();
 
 /// Flatten at subpixel precision for glyphs up to 256 physical px/em, covering the current
 /// 1080p and 4K typography with the same geometry.
 const TOLERANCE: f32 = 0.15 / 256.;
-
-/// Noto Sans SC (font-cjk) has no Hangul syllables; these go to font-kr instead.
-/// Keep in sync with is_hangul() in tools/font-weights.py, which builds font-kr.
-fn is_hangul(c: char) -> bool {
-    matches!(
-        c,
-        '\u{1100}'..='\u{11FF}'
-            | '\u{3130}'..='\u{318F}'
-            | '\u{A960}'..='\u{A97F}'
-            | '\u{AC00}'..='\u{D7A3}'
-            | '\u{D7B0}'..='\u{D7FF}'
-    )
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FaceId(u8);
@@ -45,13 +32,7 @@ impl FaceId {
     }
 
     fn fallback(c: char, weight: u16) -> Self {
-        let family = if is_hangul(c) {
-            1
-        } else if is_hebrew(c) {
-            2
-        } else {
-            0
-        };
+        let family = usize::from(is_hebrew(c));
         Self((WEIGHTS.len() + 2 * family + usize::from(weight >= 500)) as u8)
     }
 
@@ -75,7 +56,8 @@ pub struct Glyph {
     pub index: u16,
 }
 
-/// Faces open on first use, so Korean or Hebrew text never maps the larger Chinese font.
+/// Faces open on first use, so only Hebrew text maps the Hebrew font. Chinese, Japanese and
+/// Korean have none, and draw as boxes.
 #[derive(Clone, Default)]
 pub struct Faces(Option<Rc<Opened>>);
 

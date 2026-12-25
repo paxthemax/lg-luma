@@ -19,7 +19,6 @@ const places = {
   uk: { name: 'Відень', region: 'Відень', country: 'Австрія' },
   en: { name: 'Vienna', region: 'Vienna', country: 'Austria' },
   de: { name: 'Wien', region: 'Wien', country: 'Österreich' },
-  zh: { name: '维也纳', region: '维也纳', country: '奥地利' },
   pt: { name: 'Viena', region: 'Viena', country: 'Áustria' },
   tr: { name: 'İzmir', region: 'İzmir', country: 'Türkiye' },
   vi: { name: 'Viên', region: 'Viên', country: 'Áo' },
@@ -133,7 +132,7 @@ try {
   );
   const languages = await scenario('picker-en', picker);
   assert.equal(languages.subpage, 'Language');
-  for (const name of ['Català', 'English', 'Deutsch', '简体中文', 'Español', 'Português (Brasil)'])
+  for (const name of ['Català', 'English', 'Deutsch', 'Español', 'Português (Brasil)'])
     assert.ok(languages.ui_text.includes(name));
 
   const german = await scenario('de-home', `${picker},up,enter,home`);
@@ -144,31 +143,31 @@ try {
   assert.equal(persisted.preferences.language, 'de');
   contains(persisted, 'language', 'de');
 
-  const chinese = await scenario(
-    'zh-home',
-    `${picker},${Array(17).fill('down').join(',')},enter,home`,
+  const ukrainianFirst = await scenario(
+    'uk-first-home',
+    `${picker},${Array(15).fill('down').join(',')},enter,home`,
   );
-  assert.equal(chinese.preferences.language, 'zh');
-  contains(chinese, 'setWeatherLocation', 'zh');
-  assert.ok(!chinese.ui_text.includes('Netflix'));
-  assert.ok(chinese.ui_text.includes('10月21日星期三'));
-  const chineseSettings = await scenario('zh-settings', 'settings');
-  contains(chineseSettings, 'language', 'zh');
+  assert.equal(ukrainianFirst.preferences.language, 'uk');
+  contains(ukrainianFirst, 'setWeatherLocation', 'uk');
+  assert.ok(!ukrainianFirst.ui_text.includes('Netflix'));
+  assert.ok(ukrainianFirst.ui_text.includes('СЕРЕДА, 21 ЖОВТНЯ'));
+  const ukrainianFirstSettings = await scenario('uk-settings', 'settings');
+  contains(ukrainianFirstSettings, 'language', 'uk');
 
   const selected = await scenario(
-    'zh-weather',
+    'uk-weather',
     `${location},type:Vienna,back,enter,await-search,down,enter,home,await-weather`,
   );
-  assert.equal(selected.preferences.weather_location.name, '维也纳');
-  containsWeatherCondition(selected, 'zh');
-  assert.equal(requests.find((request) => request.path === '/v1/search').query.language, 'zh');
+  assert.equal(selected.preferences.weather_location.name, 'Відень');
+  containsWeatherCondition(selected, 'uk');
+  assert.equal(requests.find((request) => request.path === '/v1/search').query.language, 'uk');
   const forecasts = requests.filter((request) => request.path === '/v1/forecast').length;
   const changed = await scenario(
     'de-weather',
-    `${picker},${Array(17).fill('up').join(',')},enter,home,await-weather`,
+    `${picker},${Array(15).fill('up').join(',')},enter,home,await-weather`,
   );
   assert.equal(changed.preferences.language, 'de');
-  assert.equal(changed.preferences.weather_location.name, '维也纳');
+  assert.equal(changed.preferences.weather_location.name, 'Відень');
   containsWeatherCondition(changed, 'de');
   assert.equal(
     requests.filter((request) => request.path === '/v1/forecast').length,
@@ -189,13 +188,13 @@ try {
   contains(germanDialog, 'removeFavorite', 'de');
   contains(germanDialog, 'hideApp', 'de');
   const saved = JSON.parse(await fs.readFile(preferences, 'utf8'));
-  await fs.writeFile(preferences, JSON.stringify({ ...saved, language: 'zh' }));
-  const chineseDialog = await scenario('zh-dialog', manageApps);
-  contains(chineseDialog, 'removeFavorite', 'zh');
-  contains(chineseDialog, 'hideApp', 'zh');
-  const input = await scenario('zh-input-options', `${inputsPage},enter`);
+  await fs.writeFile(preferences, JSON.stringify({ ...saved, language: 'uk' }));
+  const ukrainianFirstDialog = await scenario('uk-dialog', manageApps);
+  contains(ukrainianFirstDialog, 'removeFavorite', 'uk');
+  contains(ukrainianFirstDialog, 'hideApp', 'uk');
+  const input = await scenario('uk-input-options', `${inputsPage},enter`);
   for (const key of ['stateOn', 'stateOff', 'stateAuto', 'inputWhenConnected'])
-    contains(input, key, 'zh');
+    contains(input, key, 'uk');
   const customId = `custom-${'2'.repeat(32)}`;
   const customDirectory = path.join(temporary, 'wallpapers', customId);
   await fs.mkdir(customDirectory, { recursive: true });
@@ -208,29 +207,29 @@ try {
     path.join(customDirectory, 'thumbnail.jpg'),
   );
   await fs.writeFile(path.join(customDirectory, 'metadata.json'), JSON.stringify({ id: customId }));
-  const background = await scenario('zh-background', backgroundsPage);
-  for (const key of ['background', 'uploadWallpaper']) contains(background, key, 'zh');
+  const background = await scenario('uk-background', backgroundsPage);
+  for (const key of ['background', 'uploadWallpaper']) contains(background, key, 'uk');
   assert.deepEqual(background.focus, { Background: 0 });
   // Background thumbnails have no captions; their actions are translated in the popup.
   const backgroundOptions = await scenario(
-    'zh-background-options',
+    'uk-background-options',
     `${backgroundsPage},right,enter`,
   );
   assert.equal(backgroundOptions.modal, true);
   assert.equal(backgroundOptions.focus, 'UseBackground');
-  for (const key of ['useBackground', 'deleteBackground']) contains(backgroundOptions, key, 'zh');
-  const keyboard = await scenario('zh-keyboard', `${location},type:Vienna`);
+  for (const key of ['useBackground', 'deleteBackground']) contains(backgroundOptions, key, 'uk');
+  const keyboard = await scenario('uk-keyboard', `${location},type:Vienna`);
   for (const key of ['cityPostcode', 'space', 'delete', 'clear', 'done'])
-    contains(keyboard, key, 'zh');
-  const widgetSettings = await scenario('zh-widget-manager', widgetsPage);
+    contains(keyboard, key, 'uk');
+  const widgetSettings = await scenario('uk-widget-manager', widgetsPage);
   assert.equal(widgetSettings.focus, 'WidgetAdd');
-  for (const key of ['widgets', 'addWidget', 'resetWidgets']) contains(widgetSettings, key, 'zh');
-  const weatherSettings = await scenario('zh-weather-settings', weatherPage);
+  for (const key of ['widgets', 'addWidget', 'resetWidgets']) contains(widgetSettings, key, 'uk');
+  const weatherSettings = await scenario('uk-weather-settings', weatherPage);
   assert.equal(weatherSettings.subpage, 'Weather');
   assert.equal(weatherSettings.focus, 'WeatherLocation');
-  assert.ok(!weatherSettings.ui_text.includes(messages.showWidget.zh));
+  assert.ok(!weatherSettings.ui_text.includes(messages.showWidget.uk));
   for (const key of ['widgets', 'location', 'temperature', 'weatherStyle'])
-    contains(weatherSettings, key, 'zh');
+    contains(weatherSettings, key, 'uk');
   assert.ok(
     !weatherSettings.ui_text.some((label) => label.includes('Open-Meteo')),
     'Weather credit is not shown in the UI',
@@ -318,11 +317,8 @@ try {
   const hebrewPicker = `${ukrainianPicker},down`;
   const hebrewFocused = await scenario('he-picker', hebrewPicker);
   assert.deepEqual(hebrewFocused.focus, { Choice: 17 });
+  assert.ok(hebrewFocused.scroll > 0, 'The last language must scroll fully into view');
   assert.ok(hebrewFocused.ui_text.includes('עברית'));
-  const chineseFocused = await scenario('zh-picker-last', `${hebrewPicker},down`);
-  assert.deepEqual(chineseFocused.focus, { Choice: 18 });
-  assert.ok(chineseFocused.scroll > 0, 'Simplified Chinese must scroll fully into view');
-  assert.ok(chineseFocused.ui_text.includes('简体中文'));
   const vietnamese = await scenario('vi-home', `${vietnamesePicker},enter,home`);
   assert.equal(vietnamese.preferences.language, 'vi');
   contains(vietnamese, 'setWeatherLocation', 'vi');
@@ -398,30 +394,10 @@ try {
       weather_position: { column: 4, row: 0 },
     }),
   );
-  const traditionalPicker = `${picker},${Array(17).fill('down').join(',')}`;
-  const traditionalFocused = await scenario('zh-tw-picker', traditionalPicker);
-  assert.deepEqual(traditionalFocused.focus, { Choice: 19 });
-  assert.ok(traditionalFocused.scroll > 0);
-  assert.ok(traditionalFocused.ui_text.includes('繁體中文'));
-  const traditional = await scenario('zh-tw-home', `${traditionalPicker},enter,home`);
-  assert.equal(traditional.preferences.language, 'zh-tw');
-  contains(traditional, 'setWeatherLocation', 'zh-tw');
-  assert.ok(traditional.ui_text.includes('10月21日星期三'));
-  assert.ok(!traditional.ui_text.includes('Netflix'));
-  const traditionalSettings = await scenario('zh-tw-settings', 'settings');
-  assert.equal(traditionalSettings.preferences.language, 'zh-tw');
-  for (const key of ['language', 'clock']) contains(traditionalSettings, key, 'zh-tw');
-  const traditionalWeather = await scenario(
-    'zh-tw-weather',
-    `${location},type:Vienna,back,enter,await-search,down,enter,home,await-weather`,
+  const hebrew = await scenario(
+    'he-home',
+    `${picker},${Array(15).fill('down').join(',')},enter,home`,
   );
-  containsWeatherCondition(traditionalWeather, 'zh-tw');
-  assert.equal(
-    requests.filter((request) => request.path === '/v1/search').at(-1).query.language,
-    'zh',
-  );
-
-  const hebrew = await scenario('he-home', `${picker},up,up,enter,home`);
   assert.equal(hebrew.preferences.language, 'he');
   const hebrewSettings = await scenario('he-settings', 'settings');
   assert.equal(hebrewSettings.preferences.language, 'he');
@@ -562,7 +538,7 @@ try {
   );
 
   console.log(
-    'Native translation checks passed: saved language selection, shared labels, locale formatting, accented and Cyrillic glyphs, deletion dialogs, localized geocoding/weather, unchanged app names and Chinese glyphs.',
+    'Native translation checks passed: saved language selection, shared labels, locale formatting, accented, Cyrillic and Hebrew glyphs, deletion dialogs, localized geocoding/weather and unchanged app names.',
   );
 } finally {
   server.closeAllConnections();

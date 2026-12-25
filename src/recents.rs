@@ -96,18 +96,48 @@ pub fn normalize(reply: &Value) -> Result<Vec<Entry>, String> {
     Ok(result)
 }
 
-/// Opens what the TV showed before Luma: the newest entry of its history, which has apps and
-/// inputs opened from anywhere. `known` is the last one Luma opened itself, for TVs that do
-/// not tell. None when there is nothing to go back to.
+/// What the TV shows while someone asks for the last source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Front {
+    Luma,
+    Source(String),
+    /// Something else, which the TV does not name.
+    Unknown,
+}
+
+impl Front {
+    /// From the TV's foreground app, while Luma is in the background.
+    pub fn behind(reply: Result<Value, String>) -> Self {
+        match reply.as_ref().map(|reply| reply["appId"].as_str()) {
+            Ok(Some(id)) if valid_app_id(id) && !excluded(id) => Self::Source(id.into()),
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Opens the source before the one in front: from Luma the newest entry of the TV's history,
+/// which has apps and inputs opened from anywhere, and from a source the newest other one.
+/// `known` is the last one Luma opened itself, for TVs that do not tell. None when there is
+/// nothing to go back to.
 pub fn reopen(
+    front: &Front,
     known: Option<String>,
     history: Result<Value, String>,
     open: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<Option<String>, String> {
     let newest = history.and_then(|reply| normalize(&reply)).map(|entries| {
-        let mut ids = entries.into_iter().map(|entry| entry.app.id);
-        ids.find(|id| !crate::scroll_preview::is_placeholder(id))
+        let mut ids = entries
+            .into_iter()
+            .map(|entry| entry.app.id)
+            .filter(|id| !crate::scroll_preview::is_placeholder(id));
+        match front {
+            Front::Luma => ids.next(),
+            Front::Source(front) => ids.find(|id| id != front),
+            // What is in front opened last.
+            Front::Unknown => ids.nth(1),
+        }
     });
+    let known = known.filter(|id| !matches!(front, Front::Source(front) if front == id));
     let id = match (newest, known) {
         (Ok(Some(id)), _) | (_, Some(id)) => id,
         (Ok(None), None) => return Ok(None),

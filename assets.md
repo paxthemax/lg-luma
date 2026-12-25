@@ -23,15 +23,14 @@
   Third-party artwork and trademarks belong to their respective owners.
   `assets/ui-icons/signature.svg` is the author's original signature, shared with Pfefferbreze.
 - Inter variable font (Latin, Latin Extended-A, Vietnamese + Cyrillic subset, `opsz` pinned at 14): Rasmus Andersson, SIL Open Font License 1.1, `assets/fonts/ofl.txt`.
-- Noto Sans SC: copyright 2014–2021 Adobe, SIL OFL 1.1. Source/license in `assets/fonts/`;
-  `tools/font-assets.mjs` pins the Google Fonts revision and checksums. Generated regular/medium
-  subsets are renamed Luma CJK and retain copyright/license tables.
-- Noto Sans KR: copyright 2014–2021 Adobe, SIL OFL 1.1 (same license text as Noto Sans SC,
-  `assets/fonts/noto-ofl.txt`). Pinned the same way. Google Fonts ships Hangul only in this family,
-  not in Noto Sans SC; generated Hangul-only regular/medium subsets are renamed Luma KR.
-- Noto Sans Hebrew: copyright 2022 The Noto Project Authors, SIL OFL 1.1,
-  `assets/fonts/noto-hebrew-ofl.txt`. Pinned the same way. Inter has no Hebrew; generated
-  Hebrew-only regular/medium subsets (wdth pinned at 100) are renamed Luma HE.
+- Noto Sans SC: copyright 2014–2021 Adobe, SIL OFL 1.1, `assets/fonts/noto-ofl.txt`. Only the
+  symbols, arrows and Greek that Inter lacks are kept, as `assets/fonts/noto-sans-symbols.ttf`;
+  `tools/font-symbols.py` derives them from the Google Fonts revision in `tools/font-assets.mjs`.
+  Generated regular/medium subsets are renamed Luma Symbols and retain copyright/license tables.
+- Noto Sans Hebrew: copyright 2022 The Noto Project Authors, SIL OFL 1.1. Source/license in
+  `assets/fonts/`; `tools/font-assets.mjs` pins the Google Fonts revision and checksums. Inter has
+  no Hebrew; generated Hebrew-only regular/medium subsets (wdth pinned at 100) are renamed Luma HE
+  and retain copyright/license tables.
 - Lucide interface icons (including the Back symbol shared with the paired remote):
   exported standalone SVG sources in `assets/ui-icons/`, ISC license
   bundled at `assets/licenses/lucide.txt`. The Luma upload icon, `tv-input.svg`, `wifi-off.svg` and

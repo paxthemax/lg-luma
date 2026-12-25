@@ -79,6 +79,8 @@ pub enum Exit {
     Dismiss,
     Launched(String),
     Launcher,
+    /// The last-source button was pressed while the dock was open.
+    LastSource,
     Quit,
 }
 
@@ -86,7 +88,9 @@ pub use luma_tv_helper::shortcut_setting::switcher::Destination;
 
 pub fn requested(value: &serde_json::Value) -> Option<Destination> {
     let target = |v: &serde_json::Value| {
-        if v["lumaAdvancedSettings"] == true {
+        if v["lumaLastSource"] == true {
+            Some(Destination::LastSource)
+        } else if v["lumaAdvancedSettings"] == true {
             Some(Destination::Advanced)
         } else if v["lumaQuickSettings"] == true {
             Some(Destination::Quick)
@@ -141,6 +145,14 @@ fn only_explicit_launch_requests_route_to_the_switcher() {
         ),
         Some(Lifecycle::Switcher(Destination::Advanced))
     );
+    options.apply_launch_metadata(&json!({"params":{"lumaLastSource":true}}));
+    assert_eq!(options.switcher, Some(Destination::LastSource));
+    assert_eq!(
+        Lifecycle::from_reply(
+            &json!({"message":"relaunch","launchParams":r#"{"lumaLastSource":true}"#})
+        ),
+        Some(Lifecycle::Switcher(Destination::LastSource))
+    );
     options.apply_launch_metadata(&json!({"params":{"lumaQuickSettings":true}}));
     assert_eq!(options.switcher, Some(Destination::Quick));
     assert_eq!(
@@ -153,6 +165,8 @@ fn only_explicit_launch_requests_route_to_the_switcher() {
         json!({"lumaSwitcher":"true"}),
         json!({"lumaQuickSettings":"true"}),
         json!({"lumaAdvancedSettings":"true"}),
+        json!({"lumaLastSource":"true"}),
+        json!({"preload":"warm","lumaLastSource":true}),
         json!({"preload":"warm","lumaAdvancedSettings":true}),
         json!({"preload":"warm","lumaQuickSettings":true}),
         json!({"parameters":"invalid"}),
@@ -548,6 +562,7 @@ pub fn run(
                     1 => return Ok(Exit::Launcher),
                     2 => return Ok(Exit::Quit),
                     3 if foreground => continue,
+                    crate::LAST_SOURCE_EVENT => return Ok(Exit::LastSource),
                     _ => break,
                 }
             }

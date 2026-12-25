@@ -323,6 +323,7 @@ test('General saves the App Switcher options and the Back switch independently',
   context.state.settings.switcher_style = 'wings';
   context.state.settings.switcher_clock = false;
   context.state.settings.back_to_source = true;
+  context.state.settings.idle_off_minutes = 15;
   context.state.choices = {
     hour_24: [],
     show_seconds: [],
@@ -334,11 +335,16 @@ test('General saves the App Switcher options and the Back switch independently',
       { value: 'wings', label: 'Wings' },
       { value: 'cover_flow', label: 'Cover Flow' },
     ],
+    idle_off_minutes: [
+      { value: 0, label: 'Off' },
+      { value: 15, label: '15 min' },
+    ],
   };
   Object.assign(context.state.labels, {
     appDrawer: 'App Drawer',
     appSwitcher: 'App Switcher',
     backToSource: 'Back on Home returns to last source',
+    idleOff: 'Turn off when idle',
     reducedMotion: 'Reduced motion',
     switcherAnimation: 'Animation',
     switcherClock: 'Show time and date',
@@ -350,9 +356,9 @@ test('General saves the App Switcher options and the Back switch independently',
   );
   const general = context.sections().general();
   assert.equal(general.at(-3).children[0].textContent, 'App Drawer');
-  const [back, motion] = general
+  const [back, idle, motion] = general
     .at(-1)
-    .children[0].children.map((row) => row.querySelector('input'));
+    .children[0].children.map((row) => row.querySelector('input') ?? row.querySelector('select'));
   assert.equal(back.attributes['aria-label'], 'Back on Home returns to last source');
   assert.equal(back.checked, true);
   assert.equal(motion.attributes['aria-label'], 'Reduced motion');
@@ -387,6 +393,14 @@ test('General saves the App Switcher options and the Back switch independently',
   assert.equal(calls[2].route, 'api/settings?change=back_to_source');
   assert.equal(calls[2].settings.back_to_source, false);
   assert.equal(calls[2].settings.switcher_clock, true);
+
+  assert.equal(idle.attributes['aria-label'], 'Turn off when idle');
+  assert.equal(idle.children[1].selected, true);
+  idle.value = idle.children[0].value;
+  idle.listeners.change();
+  await context.queue;
+  assert.equal(calls[3].route, 'api/settings?change=idle_off_minutes');
+  assert.equal(calls[3].settings.idle_off_minutes, 0);
 });
 
 test('configuration choices use native selects and preserve typed values', () => {
@@ -2353,6 +2367,15 @@ test('paired Remote shortcuts load lazily, block busy changes and allow recovery
   advancedPicker.listeners.change();
   await context.queue;
   assert.equal(calls.at(-1), 'advanced_back_long');
+  context.state.labels.remoteLastSource = 'Go to last source with';
+  context.state.system.source = 'off';
+  const source = context.switcherSection('source', 'remoteLastSource').children[0].children;
+  const sourcePicker = source[0].querySelector('select');
+  assert.equal(sourcePicker.children[0].selected, true);
+  sourcePicker.value = JSON.stringify('back_long');
+  sourcePicker.listeners.change();
+  await context.queue;
+  assert.equal(calls.at(-1), 'source_back_long');
 });
 
 test('remote button labels cover all TV languages', async () => {
@@ -2364,6 +2387,7 @@ test('remote button labels cover all TV languages', async () => {
     'remoteSwitcher',
     'remoteQuick',
     'remoteAdvanced',
+    'remoteLastSource',
     'appSwitcher',
     'remoteShortcutHelp',
     'pleaseWait',

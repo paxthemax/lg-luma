@@ -1,12 +1,11 @@
 //! One values/description pair per category and scope, not per row.
 use super::{Control, Setting, Snapshot, enabled, invoke};
-use crate::platform::hbchannel_exec_luna;
+use crate::platform::{FOREGROUND, hbchannel_exec_luna};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 const GET: &str = "luna://com.webos.settingsservice/getSystemSettings";
 const DESCRIBE: &str = "luna://com.webos.settingsservice/getSystemSettingDesc";
-const FOREGROUND: &str = "luna://com.webos.applicationManager/getForegroundAppInfo";
 
 pub(super) fn page(controls: &[Control]) -> Snapshot {
     let start = Instant::now();

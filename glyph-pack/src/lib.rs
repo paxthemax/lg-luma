@@ -1,6 +1,6 @@
 //! A font reduced to what Luma draws: a character table, advances and outlines.
 //!
-//! A TrueType face has to be contiguous in memory to be parsed, so a compressed 10 MB CJK face
+//! A TrueType face has to be contiguous in memory to be parsed, so a compressed multi-megabyte face
 //! used to be inflated whole to draw a handful of characters. Here the lookup tables are plain
 //! arrays, read in place from a memory map, and outlines sit in small independent zstd blocks.
 //! Drawing a character inflates its block (a few KB) into a reused buffer and nothing else.

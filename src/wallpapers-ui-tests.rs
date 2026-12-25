@@ -244,6 +244,8 @@ fn gradient_toggle_is_saved_stable_and_switches_bundled_and_uploaded_images() {
             matches!(&scene(&state).draw[0], Draw::Image(path, ..) if path.ends_with("midnight.jpg"))
         );
     }
+    // The languages end with Hebrew, where Right goes the other way.
+    state.preferences.language = crate::i18n::Language::En;
     state.navigate(Direction::Down);
     assert_eq!(state.focus, Target::Background(0));
     state.navigate(Direction::Up);

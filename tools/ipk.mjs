@@ -118,11 +118,11 @@ export function normalizeAndVerifyPackage(bytes, manifest) {
     'licenses/sdl2.txt',
     'licenses/lucide.txt',
     'assets/font-license.txt',
-    'assets/font-cjk-license.txt',
+    'assets/font-symbols-license.txt',
     'assets/font-he-license.txt',
     'assets/version.txt',
     ...[350, 400, 450, 500, 550, 600, 650, 800].map((weight) => `assets/font-${weight}.glyphs`),
-    ...['cjk', 'kr', 'he'].flatMap((family) => [
+    ...['symbols', 'he'].flatMap((family) => [
       `assets/font-${family}-400.glyphs`,
       `assets/font-${family}-500.glyphs`,
     ]),
