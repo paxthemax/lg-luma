@@ -6,7 +6,7 @@ A native launcher for rooted LG webOS TVs, inspired by Apple TV.
 > **This is a rewrite of [ecklf/lg-luma](https://github.com/ecklf/lg-luma)** aimed at using as
 > little memory and doing as little work per frame as possible. It looks the same and has the
 > same features, plus [Back returns to the last source](#back-returns-to-the-last-source).
-> See [what was rewritten and what it saves](#about-this-rewrite). It has not been run on a TV yet.
+> See [what was rewritten and what it saves](#about-this-rewrite). So far it has run on one TV, with webOS 4.10.
 
 https://github.com/user-attachments/assets/14fb7450-6e4e-47b5-85c6-0abd6897498d
 
@@ -81,6 +81,17 @@ Measured on a desktop with software rendering, on the same scenes and settings. 
 versions; they are **not TV measurements**. Instructions are for the main thread, without the graphics
 driver. Frame times on the desktop were about the same, because software rendering dominates them.
 
+On an LG TV with webOS 4.10, on Home, two cold starts each:
+
+| TV measurement              | Upstream | This rewrite |
+| --------------------------- | -------: | -----------: |
+| Private memory              |  20.1 MB |      12.4 MB |
+| Resident memory             |  71.9 MB |      57.8 MB |
+| CPU time to start, warm     |    2.6 s |        2.1 s |
+| CPU time for 20 key presses |   0.25 s |       0.22 s |
+
+The very first start after installing takes 3.0 s of CPU time, because it rebuilds the image cache.
+
 Screenshots of 14 scenes differ from upstream by at most 2 of 255 levels in any colour channel, apart
 from the new row in Settings.
 
@@ -99,7 +110,7 @@ The IPK is 24.1 MB instead of 19.6 MB.
 ## Compatibility
 
 The reports below are for upstream Luma. This rewrite keeps its app ID, TV integration and webOS
-build, but nobody has confirmed it on these models yet.
+build. It has been checked on one webOS 4.10 TV with Home Chooser, and not on the other versions below.
 
 Luma targets rooted LG TVs running **webOS 4 or newer**. Support for replacing LG Home varies
 by model and firmware.
